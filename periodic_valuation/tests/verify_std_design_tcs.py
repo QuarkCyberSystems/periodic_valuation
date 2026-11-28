@@ -25,7 +25,7 @@ records the supersession. Rolled back unless commit=True.
 
 import frappe
 
-from periodic_valuation.tests.uat_std_pack import release_or_pend
+from periodic_valuation.tests.uat_std_pack import open_month_after, release_or_pend
 from frappe.utils import add_days, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import make_dn, make_pr
@@ -682,6 +682,11 @@ def section_e(company, wh, today):
 	i32 = std_item("_TCV-E32")
 	scv_release(company, i32, today.year, today.month, 10)
 	make_pr(i32, wh, 10, 11)  # pending variance 10 in the open period
+	# the view change settles the pending month first, and a month is settled
+	# once the next is open (DR-69): Open Next Period, inside a savepoint so
+	# the later sections still post into this month as the OPEN one
+	frappe.db.savepoint("tc32_next_period")
+	open_month_after(today, company)
 	isvc = frappe.get_doc({"doctype": "Item Settlement View Change", "company": company,
 		"item_code": i32, "to_view": "YTD", "reason": "design TC32"})
 	isvc.insert(ignore_permissions=True)
@@ -704,6 +709,8 @@ def section_e(company, wh, today):
 	tc(32, "pending variance force-settled UNDER THE OLD VIEW before the flip",
 		forced and forced[0].settlement_view == "MTD" and flt(forced[0].es_var, 2) == 10,
 		str(forced))
+	frappe.db.rollback(save_point="tc32_next_period")
+	frappe.clear_document_cache("Item", i32)
 
 
 # ===================================================================== F
@@ -726,6 +733,10 @@ def section_f(company, wh, today):
 	scv_release(company, i33, today.year, today.month, 10)
 	make_pr(i33, wh, 100, 12)   # PPV 200
 	make_dn(i33, wh, 20)        # end 80 of 100
+	# the month is settled once the next is open (DR-69); the savepoint keeps
+	# this month OPEN for the later sections
+	frappe.db.savepoint("tc33_next_period")
+	open_month_after(today, company)
 	e33 = StdEngine(company, i33, wh)
 	s33 = e33.close_period(year=today.year, month=today.month, sc=10, source=("Item", i33))
 	tc(33, "current-month close: es 160 / out 40 on 200 pool",
@@ -737,6 +748,7 @@ def section_f(company, wh, today):
 	tc(33, "IPB settlement stamps (reference 800 / inv total 160 / cons total 40)",
 		b and flt(b.closing_reference_value, 2) == 800
 		and flt(b.settlement_inventory_total, 2) == 160, str(b))
+	frappe.db.rollback(save_point="tc33_next_period")
 
 	# ---- TC36: multi-item settlement run over one period
 	pairs = []
@@ -1322,3 +1334,5 @@ def run(commit=False):
 		frappe.db.commit()
 	else:
 		frappe.db.rollback()
+	if failed:
+		raise Exception(f"{len(failed)} STD design checks failed: " + "; ".join(x[0] for x in failed))

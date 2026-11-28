@@ -89,12 +89,14 @@ def run_map(company, wh, prior):
 	tc("MAP TC-A2", flt(b.closing_qty) == 70 and flt(b.closing_value, 2) == 700,
 		f"{b.closing_qty}/{b.closing_value}")
 
-	# --- A3 blend + no RIV
-	make_pr(a, wh, 50, 20)
+	# --- A3 blend + no RIV for this item (other apps' FIFO items on the same
+	# company queue RIVs of their own; they say nothing about MAP)
+	pr3 = make_pr(a, wh, 50, 20)
 	b = ipb(a)
-	tc("MAP TC-A3", flt(b.moving_avg_price, 4) == 14.1667
-		and not frappe.db.exists("Repost Item Valuation", {"company": company}),
-		str(b.moving_avg_price))
+	rivs = frappe.get_all("Repost Item Valuation", filters={"company": company},
+		or_filters={"item_code": a, "voucher_no": ("in", [pr1.name, pr3.name])}, pluck="name")
+	tc("MAP TC-A3", flt(b.moving_avg_price, 4) == 14.1667 and not rivs,
+		f"MAP {b.moving_avg_price}, RIVs {rivs}")
 
 	# --- A4 LCV coverage: 120 on hand covers the 100-unit receipt -> 1.0 ->
 	# all 200 to inventory (DR-32, client ruling 2026-08-18); PR SLEs untouched
