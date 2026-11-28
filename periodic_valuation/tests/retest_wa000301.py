@@ -16,7 +16,7 @@ tag, so re-running makes a fresh set.
 """
 
 import frappe
-from frappe.utils import add_days, flt, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, nowdate
 
 CO = "Badia Cement"
 WH = "UAT Stores - BC"
@@ -158,6 +158,15 @@ def ensure_fixtures():
 		frappe.get_doc({"doctype": "Supplier", "supplier_name": SUP,
 			"supplier_group": frappe.get_all("Supplier Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
 		}).insert(ignore_permissions=True)
+	# the two open months item 8 posts into, where missing: previous-open and OPEN
+	for when, status in ((add_months(get_first_day(nowdate()), -1), "PREV_OPEN_UNSETTLED"),
+			(get_first_day(nowdate()), "OPEN")):
+		if not frappe.db.exists("Inventory Period", {"company": CO,
+				"period_year": when.year, "period_month": when.month}):
+			doc = frappe.get_doc({"doctype": "Inventory Period", "company": CO, "start_date": str(when)})
+			doc.flags.ignore_validate = True
+			doc.insert(ignore_permissions=True)
+			frappe.db.set_value("Inventory Period", doc.name, "status", status, update_modified=False)
 	if not frappe.db.exists("Customer", CUST):
 		frappe.get_doc({"doctype": "Customer", "customer_name": CUST,
 			"customer_group": frappe.get_all("Customer Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
@@ -238,13 +247,14 @@ def run(commit=False):
 	# --- Item 8: backdated Stock Count uses prior-period on-hand + cascades
 	try:
 		it = sc(8, "BDCOUNT")
-		pr(it, 100, 10, "2026-06-15")     # prior period (June)
-		pr(it, 10, 10, today)             # current (July)
-		scb = count(it, 90, "2026-06-20")  # count in June: 90 vs 100 -> -10
-		jun = ipb(it, 2026, 6); cur = ipb(it)
-		result("8", f"backdated count {scb.name}: June 90/900, current cascades to 100/1000",
-			flt(jun.closing_qty) == 90 and flt(cur.closing_qty) == 100,
-			f"Jun {jun.closing_qty} cur {cur.closing_qty}")
+		prior = add_months(get_first_day(today), -1)                 # the previous-open month
+		pr(it, 100, 10, str(prior.replace(day=15)))
+		pr(it, 10, 10, today)                                         # current month
+		scb = count(it, 90, str(prior.replace(day=20)))               # count there: 90 vs 100 -> -10
+		bd = ipb(it, prior.year, prior.month); cur = ipb(it)
+		result("8", f"backdated count {scb.name}: {prior:%Y-%m} 90/900, current cascades to 100/1000",
+			flt(bd.closing_qty) == 90 and flt(cur.closing_qty) == 100,
+			f"{prior:%Y-%m} {bd.closing_qty} cur {cur.closing_qty}")
 	except Exception as e:
 		result("8", "backdated count carryover", False, str(e)[:120])
 

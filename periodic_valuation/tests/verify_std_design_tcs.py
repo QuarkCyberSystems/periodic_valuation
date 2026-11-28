@@ -1315,6 +1315,18 @@ def run(commit=False):
 	frappe.db.set_single_value("Buying Settings", "maintain_same_rate", 0)
 	frappe.db.set_single_value("Accounts Settings", "over_billing_allowance", 50)
 	today = getdate(nowdate())
+	# the two open months the sections post into: the previous month
+	# previous-open (backdated scenarios), this month OPEN. A fresh site has
+	# no periods, and the first posting opens only the current month.
+	for when, status in ((add_days(get_first_day(today), -1), "PREV_OPEN_UNSETTLED"), (today, "OPEN")):
+		name = frappe.db.get_value("Inventory Period",
+			{"company": company, "period_year": when.year, "period_month": when.month})
+		if not name:
+			doc = frappe.get_doc({"doctype": "Inventory Period", "company": company,
+				"start_date": str(get_first_day(when))})
+			doc.flags.ignore_validate = True
+			name = doc.insert(ignore_permissions=True).name
+		frappe.db.set_value("Inventory Period", name, "status", status, update_modified=False)
 
 	sections = [section_a, section_b, section_c, section_d, section_e,
 		section_f, section_g, section_h, section_i, section_j, section_k, section_l]
