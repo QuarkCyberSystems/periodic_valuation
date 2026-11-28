@@ -324,8 +324,13 @@ def run(commit=False):
 	# ---- current-month activity
 	basic_postings(wh, a, cy, cm)
 	settlement_setups(wh, cy, cm)
-	migration_and_governance(wh, wh2, a, cy, cm)
+	pr32 = migration_and_governance(wh, wh2, a, cy, cm)
 	reversal_and_edges(wh, a, cy, cm)
+
+	# ---- Open Next Period: the current month becomes previous-open, so it
+	# can be settled (DR-69: a month is settled once the next is open)
+	open_month_after(today)
+	view_change(pr32, cy, cm)
 
 	# ---- current month-end run + settlement assertions
 	run2 = settlement_run(cy, cm)
@@ -348,6 +353,8 @@ def run(commit=False):
 	else:
 		frappe.db.rollback()
 		print("ROLLED BACK")
+	if failed:
+		raise Exception(f"{len(failed)} STD UAT pack checks failed: " + "; ".join(x[0] for x in failed))
 
 
 # ---------------------------------------------------------------- sections
@@ -675,9 +682,16 @@ def migration_and_governance(wh, wh2, a, cy, cm):
 	idx(31, "Go-live opening 100 @ legacy 15 against SC 12", [("Stock Reconciliation", sr.name)],
 		"Beg: Inv 1200 / PPV 300 / FY Carry -1500", fmt(g))
 
-	# TC32 ISVC MTD -> YTD with pending variance
+	# TC32 pending variance in the current month; the view change itself is
+	# submitted once the next month is open (view_change)
 	scv_release("UAT-STD-TC32", cy, cm, 10)
-	pr32 = make_pr("UAT-STD-TC32", wh, 10, 11)
+	return make_pr("UAT-STD-TC32", wh, 10, 11).name
+
+
+def view_change(pr32, cy, cm):
+	"""TC32: ISVC MTD -> YTD with the pending variance of the month just
+	made previous-open. The view change settles that month under the old
+	view first; it refuses while the item has movements in the OPEN month."""
 	isvc = frappe.get_doc({"doctype": "Item Settlement View Change", "company": COMPANY,
 		"item_code": "UAT-STD-TC32", "to_view": "YTD", "reason": "UAT pack TC32"})
 	isvc.insert(ignore_permissions=True)
@@ -693,7 +707,7 @@ def migration_and_governance(wh, wh2, a, cy, cm):
 	check(32, "flip posted: pending variance settled under MTD first, item now YTD",
 		frappe.db.get_value("Item", "UAT-STD-TC32", "settlement_view") == "YTD"
 		and s and s.settlement_view == "MTD" and flt(s.es_var, 2) == 10, str(s))
-	idx(32, "Settlement view change MTD -> YTD", [("Purchase Receipt", pr32.name),
+	idx(32, "Settlement view change MTD -> YTD", [("Purchase Receipt", pr32),
 		("Item Settlement View Change", isvc.name)] + ([("Inventory Period Settlement", s.name)] if s else []),
 		"SoD enforced; forced MTD settle es 10; Item.settlement_view = YTD",
 		f"item {frappe.db.get_value('Item', 'UAT-STD-TC32', 'settlement_view')}, settle {s and s.es_var}")
