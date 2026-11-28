@@ -193,7 +193,10 @@ PLATFORM_CONTRACT = "0.2"
 # Material positions through qcs_platform.handover.
 # P10 (net returns): the un-return (DR-72) needs core's returned-quantity maps signed
 # handover_receiver: a cost allocation run pushes Material positions to the Item Cost Adjustment (CAR-38)
-REQUIRES = ("P1", "P2", "P2b", "P4", "P6", "P10", "bases:valuation_sockets", "handover_source", "handover_receiver")
+# posting_guards (D-118 (1)): the no-manual-drift rule runs on accounting-event postings too
+REQUIRES = (
+	"P1", "P2", "P2b", "P4", "P6", "P10", "bases:valuation_sockets", "handover_source", "handover_receiver", "posting_guards",
+)
 
 
 PLATFORM_TOO_OLD = (
