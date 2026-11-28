@@ -73,7 +73,7 @@ def block_manual_stock_journal(doc, method=None):
 
 
 def posting_guard(source, event, rows):
-	"""`qcs_platform.posting` guard (D-118 (1), cross-app M-3): a document
+	"""`qcs_platform.posting` guard (D-118 (1)): a document
 	posting by accounting events (an Asset Value Adjustment, a scrap) is
 	held to the journal rule - no row on a kernel-maintained inventory
 	account. Core's own "can only be updated via Stock Transactions" check
