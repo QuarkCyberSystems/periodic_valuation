@@ -34,6 +34,10 @@
   "adjust_qty",
   "adjust_value",
   "reval_value",
+  "reval_beginning_value",
+  "reval_receipt_value",
+  "reval_issue_value",
+  "reval_other_value",
   "prd_value",
   "sec_closing",
   "closing_qty",
@@ -54,6 +58,10 @@
   "ytd_adjust_value",
   "col_ytd2",
   "ytd_reval_value",
+  "ytd_reval_beginning_value",
+  "ytd_reval_receipt_value",
+  "ytd_reval_issue_value",
+  "ytd_reval_other_value",
   "ytd_closing_qty",
   "ytd_closing_value",
   "sec_map_state",
@@ -522,6 +530,66 @@
    "fieldtype": "Currency",
    "label": "Closing Reference Value",
    "read_only": 1
+  },
+  {
+   "fieldname": "reval_beginning_value",
+   "fieldtype": "Currency",
+   "label": "Beginning Balance Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'",
+   "description": "Standard cost: the part of Reval Value from revaluing the quantity carried into the month (Rev Beg, and its reversal when an earlier month's cost was corrected)."
+  },
+  {
+   "fieldname": "reval_receipt_value",
+   "fieldtype": "Currency",
+   "label": "Receipt Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'",
+   "description": "Standard cost: the part of Reval Value from revaluing the month's receipts (REV In)."
+  },
+  {
+   "fieldname": "reval_issue_value",
+   "fieldtype": "Currency",
+   "label": "Issue Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'",
+   "description": "Standard cost: the part of Reval Value from revaluing the month's issues (REV out); negative when the standard goes up."
+  },
+  {
+   "fieldname": "reval_other_value",
+   "fieldtype": "Currency",
+   "label": "Other Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'",
+   "description": "Standard cost: the rest of Reval Value - backdated-posting bridges, settlement legs, landed cost and price differences - so the four parts add up to Reval Value."
+  },
+  {
+   "fieldname": "ytd_reval_beginning_value",
+   "fieldtype": "Currency",
+   "label": "YTD Beginning Balance Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'"
+  },
+  {
+   "fieldname": "ytd_reval_receipt_value",
+   "fieldtype": "Currency",
+   "label": "YTD Receipt Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'"
+  },
+  {
+   "fieldname": "ytd_reval_issue_value",
+   "fieldtype": "Currency",
+   "label": "YTD Issue Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'"
+  },
+  {
+   "fieldname": "ytd_reval_other_value",
+   "fieldtype": "Currency",
+   "label": "YTD Other Revaluation",
+   "read_only": 1,
+   "depends_on": "eval:doc.valuation_method=='Periodic Standard Cost'"
   }
  ],
  "idx": 0,
