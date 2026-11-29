@@ -24,7 +24,7 @@ import calendar
 from datetime import date
 
 import frappe
-from frappe.utils import flt, getdate, now_datetime, nowdate
+from frappe.utils import flt, now_datetime
 
 
 def execute():
@@ -78,6 +78,7 @@ def _transfer_misrouted_stock(company, periods, log):
 
 	from periodic_valuation.shared.accounts import get_inventory_account
 	from periodic_valuation.shared.immutable import KERNEL_FLAG
+	from periodic_valuation.shared.periods import current_period_day
 
 	moved = {}
 	for e in frappe.db.sql("""SELECT e.name, e.item_code, e.warehouse, e.total_sc, e.period_year, e.period_month
@@ -102,7 +103,9 @@ def _transfer_misrouted_stock(company, periods, log):
 		if not amount:
 			continue
 		target = next((p for p in periods if (p.period_year, p.period_month) == (y, m)), open_p)
-		day = getdate(nowdate()) if target.status == "OPEN" else _month_end(target)
+		# the OPEN month's day as the period machine sees it, never the calendar's: on a site whose
+		# calendar has moved past its open month, today would post into a month with no period
+		day = current_period_day(company) if target.status == "OPEN" else _month_end(target)
 		frappe.flags[KERNEL_FLAG] = True
 		try:
 			ive = frappe.get_doc({"doctype": "Inventory Valuation Event", "company": company, "item_code": item,
