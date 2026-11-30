@@ -98,20 +98,35 @@ def _transfer_misrouted_stock(company, periods, log):
 		moved[key] = flt(moved.get(key, 0) + flt(e.total_sc), 2)
 
 	# what an earlier run already moved (its account_transfer events) is not moved again: a second
-	# run - by hand, or on a site with an unrelated discrepancy - would otherwise post the transfer twice
-	already = _already_transferred(company)
+	# run - by hand, or on a site with an unrelated discrepancy - would otherwise post the transfer twice.
+	# Both sides go through one target function (a month no longer open folds into the OPEN month), so a
+	# transfer dated in a month that has since closed still matches the legs it moved (chief review A-M1)
 	open_p = next(p for p in periods if p.status == "OPEN")
+	by_month = {(p.period_year, p.period_month): p for p in periods}
+
+	def target_of(y, m):
+		return by_month.get((y, m), open_p)
+
+	desired, pair_desired = {}, {}
+	for (item, wh, inv, wrong, y, m), amount in moved.items():
+		t = target_of(y, m)
+		desired[(item, wh, inv, wrong, t.name)] = flt(desired.get((item, wh, inv, wrong, t.name), 0.0) + amount, 2)
+		pair_desired[(item, wh, wrong)] = flt(pair_desired.get((item, wh, wrong), 0.0) + amount, 2)
+	done, pair_done = {}, {}
+	for (item, wh, account, y, m), amount in _already_transferred(company).items():
+		t = target_of(y, m)
+		done[(item, wh, account, t.name)] = flt(done.get((item, wh, account, t.name), 0.0) + amount, 2)
+		pair_done[(item, wh, account)] = flt(pair_done.get((item, wh, account), 0.0) + amount, 2)
 	cost_center = frappe.get_cached_value("Company", company, "cost_center")
-	for (item, wh, inv, wrong, y, m), amount in sorted(moved.items()):
-		target = next((p for p in periods if (p.period_year, p.period_month) == (y, m)), open_p)
-		# per target month, so opposite moves of one pair in two months are each matched in their own month
-		key = (item, wh, wrong, target.period_year, target.period_month)
-		prior = already.get(key, 0.0)
-		taken = max(min(prior, amount), 0.0) if amount > 0 else min(max(prior, amount), 0.0)
-		already[key] = flt(prior - taken, 2)
-		amount = flt(amount - taken, 2)
-		if not amount:
+	targets = {p.name: p for p in periods}
+	for (item, wh, inv, wrong, tname), want in sorted(desired.items()):
+		# a pair already moved in full is left alone - no +x / -x pair on every run
+		if abs(flt(pair_desired[(item, wh, wrong)]) - flt(pair_done.get((item, wh, wrong), 0.0))) < 0.005:
 			continue
+		amount = flt(want - done.get((item, wh, wrong, tname), 0.0), 2)
+		if abs(amount) < 0.005:
+			continue
+		target = targets[tname]
 		# the OPEN month's day as the period machine sees it, never the calendar's: on a site whose
 		# calendar has moved past its open month, today would post into a month with no period
 		day = current_period_day(company) if target.status == "OPEN" else _month_end(target)

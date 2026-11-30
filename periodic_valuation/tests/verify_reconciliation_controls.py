@@ -15,6 +15,9 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
   7  a second run moves nothing again (each pair's earlier transfers count)
   8  ...per month: one pair misrouted +200 in one month and -40 in the next is
      not re-moved by a second run (the earlier moves are matched month by month)
+  9  ...and after the period rolls: once the previous month has closed, its
+     transfers still match the legs they moved (both fold into the open month),
+     so a run after the roll posts nothing again (chief review A-M1)
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -196,6 +199,21 @@ def _run():
 			frappe.db.rollback(save_point="dr69_mixed_second")
 		check("8: a pair moved +200 and -40 in two months is moved once, and not again on a second run",
 			len(first) == 2 and second == first, (first, second))
+
+		# ---- 9: after the period rolls ---------------------------------------------
+		before_roll = {i: sorted(frappe.get_all("Inventory Valuation Event", filters={"item_code": i,
+			"reason_code": "account_transfer"}, pluck="name")) for i in (ma, mm)}
+		frappe.db.savepoint("dr69_after_roll")
+		try:
+			frappe.db.set_value("Inventory Period", pp, "status", "SETTLED_FROZEN", update_modified=False)
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY,
+				[frappe.get_doc("Inventory Period", cp)], {cp: []})
+			after_roll = {i: sorted(frappe.get_all("Inventory Valuation Event", filters={"item_code": i,
+				"reason_code": "account_transfer"}, pluck="name")) for i in (ma, mm)}
+		finally:
+			frappe.db.rollback(save_point="dr69_after_roll")
+		check("9: after the previous month closes, a run moves neither pair again", after_roll == before_roll,
+			(before_roll, after_roll))
 
 		# ---- 6: an OPEN-month transfer, with the calendar past the open month ---------
 		mo = pack.std_item("_DR69-MISROUTED-OPEN")
