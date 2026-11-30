@@ -18,6 +18,13 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
   9  ...and after the period rolls: once the previous month has closed, its
      transfers still match the legs they moved (both fold into the open month),
      so a run after the roll posts nothing again (chief review A-M1)
+ 10  a pair never moved is moved even when its legs net to zero across months:
+     +200 in the previous month and -200 in the open month are each moved on
+     the first run (design-conformance R085)
+ 11  cumulative, as the gate measures: a leg of a month since closed, moved into
+     the month then OPEN, then the period rolls and the pair gains a new leg -
+     the next run leaves every open month's net on the wrong account at zero
+     (chief review A3-M1)
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -214,6 +221,61 @@ def _run():
 			frappe.db.rollback(save_point="dr69_after_roll")
 		check("9: after the previous month closes, a run moves neither pair again", after_roll == before_roll,
 			(before_roll, after_roll))
+
+		# ---- 10: a never-moved pair whose legs net to zero ------------------------------
+		mz = pack.std_item("_DR69-NETZERO")
+		pack.scv_release(mz, prev.year, prev.month, 20)
+		prz = pack.make_pr(mz, wh, 10, 20, posting_date=str(add_days(prev, 2)))
+		dnz = pack.make_dn(mz, wh, 10)
+		for voucher in (prz.name, dnz.name):
+			frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+				(other, voucher, a.stock))
+		frappe.db.savepoint("dr69_net_zero")
+		try:
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY, periods, {pp: [], cp: []})
+			zt = frappe.get_all("Inventory Valuation Event", filters={"item_code": mz, "reason_code": "account_transfer"},
+				fields=["period_month"])
+		finally:
+			frappe.db.rollback(save_point="dr69_net_zero")
+		check("10: a never-moved pair netting to zero (+200 / -200 in two months) has each leg moved on the first run",
+			sorted(t.period_month for t in zt) == sorted([prev.month, today.month]), str(zt))
+
+		# ---- 11: a three-month roll, then a new leg -------------------------------------
+		prev2 = add_months(day1, -2)
+		frappe.db.savepoint("dr69_three_month_roll")
+		try:
+			p2 = pack.make_period(prev2.year, prev2.month, "PREV_OPEN_UNSETTLED")
+			frappe.db.set_value("Inventory Period", pp, "status", "OPEN", update_modified=False)
+			frappe.db.set_value("Inventory Period", cp, "status", "SETTLED_FROZEN", update_modified=False)
+			mr = pack.std_item("_DR69-ROLL")
+			pack.scv_release(mr, prev2.year, prev2.month, 20)
+			prr = pack.make_pr(mr, wh, 10, 20, posting_date=str(add_days(prev2, 2)))
+			frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+				(other, prr.name, a.stock))
+			# the leg's month closes; the first run moves it into the month then OPEN
+			frappe.db.set_value("Inventory Period", p2, "status", "SETTLED_FROZEN", update_modified=False)
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY, [frappe.get_doc("Inventory Period", pp)],
+				{pp: []})
+			# the period rolls: that month is previous-open, this month opens; the pair gains a leg (-40 this month)
+			frappe.db.set_value("Inventory Period", pp, "status", "PREV_OPEN_UNSETTLED", update_modified=False)
+			frappe.db.set_value("Inventory Period", cp, "status", "OPEN", update_modified=False)
+			dnr = pack.make_dn(mr, wh, 2)
+			frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+				(other, dnr.name, a.stock))
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY,
+				[frappe.get_doc("Inventory Period", n) for n in (pp, cp)], {pp: [], cp: []})
+
+			def net_on_other(upto):
+				return flt(frappe.db.sql("""SELECT COALESCE(SUM(g.debit - g.credit), 0) FROM `tabGL Entry` g
+					JOIN `tabInventory Valuation Event` e ON e.name = g.valuation_event_id
+					WHERE e.item_code = %s AND g.account = %s AND g.is_cancelled = 0 AND g.posting_date <= %s""",
+					(mr, other, get_last_day(upto)))[0][0], 2)
+
+			nets = {"previous": net_on_other(prev), "open": net_on_other(day1)}
+		finally:
+			frappe.db.rollback(save_point="dr69_three_month_roll")
+		check("11: after a three-month roll and a new leg, every open month nets to zero on the wrong account",
+			nets == {"previous": 0.0, "open": 0.0}, nets)
 
 		# ---- 6: an OPEN-month transfer, with the calendar past the open month ---------
 		mo = pack.std_item("_DR69-MISROUTED-OPEN")

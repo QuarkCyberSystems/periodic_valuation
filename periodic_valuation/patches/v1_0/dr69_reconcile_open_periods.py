@@ -97,36 +97,34 @@ def _transfer_misrouted_stock(company, periods, log):
 		key = (e.item_code, e.warehouse, inv, other.account, e.period_year, e.period_month)
 		moved[key] = flt(moved.get(key, 0) + flt(e.total_sc), 2)
 
-	# what an earlier run already moved (its account_transfer events) is not moved again: a second
-	# run - by hand, or on a site with an unrelated discrepancy - would otherwise post the transfer twice.
-	# Both sides go through one target function (a month no longer open folds into the OPEN month), so a
-	# transfer dated in a month that has since closed still matches the legs it moved (chief review A-M1)
-	open_p = next(p for p in periods if p.status == "OPEN")
-	by_month = {(p.period_year, p.period_month): p for p in periods}
-
-	def target_of(y, m):
-		return by_month.get((y, m), open_p)
-
-	desired, pair_desired = {}, {}
+	# Cumulative, as the reconciliation gate measures each open month: what a pair should have moved by the end
+	# of open month M (its misrouted legs dated up to M, a closed month's legs included) less what it has moved by
+	# then (every earlier account_transfer up to M, whichever run posted it) less what this run posts in the open
+	# months before M. A first run moves every leg, a pair already moved in full posts nothing, and a pair that
+	# gained a leg since (a reversal or return of a misrouted receipt mirrors its legs) or whose months have rolled
+	# posts exactly the difference, in the month it belongs to (chief review A3-M1; R076, R085)
+	open_months = sorted(periods, key=lambda p: (p.period_year, p.period_month))
+	needed, inv_of = {}, {}
 	for (item, wh, inv, wrong, y, m), amount in moved.items():
-		t = target_of(y, m)
-		desired[(item, wh, inv, wrong, t.name)] = flt(desired.get((item, wh, inv, wrong, t.name), 0.0) + amount, 2)
-		pair_desired[(item, wh, wrong)] = flt(pair_desired.get((item, wh, wrong), 0.0) + amount, 2)
-	done, pair_done = {}, {}
+		needed.setdefault((item, wh, wrong), []).append(((y, m), amount))
+		inv_of[(item, wh, wrong)] = inv
+	done = {}
 	for (item, wh, account, y, m), amount in _already_transferred(company).items():
-		t = target_of(y, m)
-		done[(item, wh, account, t.name)] = flt(done.get((item, wh, account, t.name), 0.0) + amount, 2)
-		pair_done[(item, wh, account)] = flt(pair_done.get((item, wh, account), 0.0) + amount, 2)
+		done.setdefault((item, wh, account), []).append(((y, m), amount))
 	cost_center = frappe.get_cached_value("Company", company, "cost_center")
-	targets = {p.name: p for p in periods}
-	for (item, wh, inv, wrong, tname), want in sorted(desired.items()):
-		# a pair already moved in full is left alone - no +x / -x pair on every run
-		if abs(flt(pair_desired[(item, wh, wrong)]) - flt(pair_done.get((item, wh, wrong), 0.0))) < 0.005:
-			continue
-		amount = flt(want - done.get((item, wh, wrong, tname), 0.0), 2)
-		if abs(amount) < 0.005:
-			continue
-		target = targets[tname]
+	plan = []
+	for pair in sorted(needed):
+		posted = 0.0
+		for target in open_months:
+			upto = (target.period_year, target.period_month)
+			want = sum(a for ym, a in needed[pair] if ym <= upto)
+			have = sum(a for ym, a in done.get(pair, ()) if ym <= upto)
+			amount = flt(want - have - posted, 2)
+			if abs(amount) >= 0.005:
+				plan.append((pair, target, amount))
+				posted = flt(posted + amount, 2)
+	for (item, wh, wrong), target, amount in plan:
+		inv = inv_of[(item, wh, wrong)]
 		# the OPEN month's day as the period machine sees it, never the calendar's: on a site whose
 		# calendar has moved past its open month, today would post into a month with no period
 		day = current_period_day(company) if target.status == "OPEN" else _month_end(target)
