@@ -199,6 +199,34 @@ def refresh_event_pools(ive):
 	StdEngine(ive.company, ive.item_code, ive.warehouse).refresh_ipb_pools(ive.period_year, ive.period_month)
 
 
+# Client ticket TSK-2026-01155 (29/11/2026): the balance's Reval Value split
+# by what each revaluation row revalued. Rev Reverse takes back an earlier
+# month's revaluation of the stock carried in, so it belongs with Rev Beg.
+REVAL_SPLIT = {
+	"Rev Beg": "reval_beginning_value", "Rev Reverse": "reval_beginning_value",
+	"REV In": "reval_receipt_value",
+	"REV out": "reval_issue_value", "REV out Reverse": "reval_issue_value",
+}
+REVAL_SPLIT_FIELDS = ("reval_beginning_value", "reval_receipt_value", "reval_issue_value", "reval_other_value")
+
+
+def revaluation_split(company, item_code, warehouse, year, month, reval_value):
+	"""The month's Reval Value split into beginning balance, receipts, issues
+	and the rest (bridges, settlement legs, cost adjustments), read from the
+	month's revaluation events. The four always add up to Reval Value.
+	Display only."""
+	engine = StdEngine(company, item_code, warehouse or None)
+	filters = engine._scope_filters()
+	filters.update({"period_year": year, "period_month": month, "std_trans": ("in", list(REVAL_SPLIT))})
+	out = dict.fromkeys(REVAL_SPLIT_FIELDS, 0.0)
+	for e in frappe.get_all("Inventory Valuation Event", filters=filters, fields=["std_trans", "total_sc"]):
+		out[REVAL_SPLIT[e.std_trans]] += flt(e.total_sc)
+	for f in REVAL_SPLIT_FIELDS[:3]:
+		out[f] = r2(out[f])
+	out["reval_other_value"] = r2(flt(reval_value) - sum(out[f] for f in REVAL_SPLIT_FIELDS[:3]))
+	return out
+
+
 def assert_month_settleable(company, year, month):
 	"""A month is settled once the next month is open - while it is the
 	previous-open month (DR-69; SAP: period-end settlement runs after the
@@ -480,15 +508,20 @@ class StdEngine:
 			"warehouse": self.warehouse or "", "period_year": year,
 			"period_month": month if self.view != "YTD" else (">=", month),
 		}
-		for row in frappe.get_all("Inventory Period Balance", filters=filters, fields=["name", "period_month"]):
+		# months in order: a YTD row sums the split of the months before it
+		for row in frappe.get_all("Inventory Period Balance", filters=filters,
+				fields=["name", "period_month", "reval_value"], order_by="period_month asc"):
 			ppv, rev = self._display_pools(year, row.period_month)
 			values = {"ppv_pool": r2(ppv), "rev_pool": r2(rev)}
+			frappe.db.set_value("Inventory Period Balance", row.name, revaluation_split(
+				self.company, self.item_code, self.physical_warehouse, year, row.period_month,
+				row.reval_value), update_modified=False)
 			if self.view == "YTD":
 				values.update(self._ytd_balance(year, row.period_month))
 			frappe.db.set_value("Inventory Period Balance", row.name, values, update_modified=False)
 
 	YTD_SUMS = ("receipt_qty", "receipt_value", "issue_qty", "issue_value",
-		"adjust_qty", "adjust_value", "reval_value",
+		"adjust_qty", "adjust_value", "reval_value", *REVAL_SPLIT_FIELDS,
 		"reversed_from_previous_qty", "reversed_from_previous_value")
 
 	def _ytd_balance(self, year, month):

@@ -21,6 +21,18 @@ class InventoryPeriodBalance(Document):
 	def validate(self):
 		self.validate_unique_scope()
 		self.validate_opening_fixed()
+		self.set_revaluation_split()
+
+	def set_revaluation_split(self):
+		"""Standard cost: Reval Value split into beginning balance, receipts,
+		issues and the rest, kept in step with every save (client ticket
+		TSK-2026-01155). Display only."""
+		if self.valuation_method != "Periodic Standard Cost" or not self.period_year:
+			return
+		from periodic_valuation.periodic_standard_cost.engine import revaluation_split
+
+		self.update(revaluation_split(self.company, self.item_code, self.warehouse,
+			self.period_year, self.period_month, self.reval_value))
 
 	def validate_opening_fixed(self):
 		"""Opening is fixed when the row is created and never changes (DR-68;
