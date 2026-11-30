@@ -113,7 +113,9 @@ def _transfer_misrouted_stock(company, periods, log):
 		done.setdefault((item, wh, account), []).append(((y, m), amount))
 	cost_center = frappe.get_cached_value("Company", company, "cost_center")
 	plan = []
-	for pair in sorted(needed):
+	# a company-scope item's settlement-family events carry no warehouse (Sett, Sett - Rev, Rev Beg): None sorts
+	# first instead of failing against a real warehouse (chief review A4-M1)
+	for pair in sorted(needed, key=lambda k: tuple("" if v is None else str(v) for v in k)):
 		posted = 0.0
 		for target in open_months:
 			upto = (target.period_year, target.period_month)
