@@ -11,6 +11,10 @@ standard-cost block can refuse.
   2  a purchase return beyond stock is refused; a return within stock posts
   3  a receipt's Cancellation after part of it was issued is refused
   4  with Block Negative Stock off, the over-return posts (the setting rules)
+  5  the block reads the month the outflow is dated in, and every later one
+     (design-conformance R054): the previous month closes at 0 while the open
+     month holds 50 - a return or an issue dated in the previous month is
+     refused, naming it; an issue dated in the open month still posts
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -18,7 +22,7 @@ Savepoint-rolled-back; run on the throwaway site.
 import traceback
 
 import frappe
-from frappe.utils import flt, get_first_day, getdate, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests import uat_std_pack as pack
 
@@ -55,13 +59,15 @@ def _refusal(fn):
 		frappe.db.rollback(save_point="sbn_refusal")
 
 
-def _return(pr, qty):
+def _return(pr, qty, posting_date=None):
 	from erpnext.controllers.sales_and_purchase_return import make_return_doc
 
 	ret = make_return_doc("Purchase Receipt", pr.name)
 	for r in ret.items:
 		r.qty = r.received_qty = -qty
 		r.rejected_qty = 0
+	if posting_date:
+		ret.posting_date, ret.set_posting_time = posting_date, 1
 	ret.insert(ignore_permissions=True)
 	ret.submit()
 	return ret
@@ -77,6 +83,7 @@ def _on_hand(item):
 
 def _run():
 	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
 
 	cur = get_first_day(getdate(nowdate()))
 	wh, _ = pack.ensure_company()
@@ -116,5 +123,28 @@ def _run():
 		msg = _refusal(lambda: _return(pr2, 5))
 		check("4: with the block off, a purchase return of 5 with 2 on hand is not refused by it",
 			BLOCKED not in msg, msg)
+
+		# ---- 5 (R054) -----------------------------------------------------------
+		frappe.db.set_value("Periodic Standard Cost Settings", settings, "block_negative_stock_std", 1)
+		prev = get_first_day(add_months(cur, -1))
+		pack.make_period(prev.year, prev.month, "PREV_OPEN_UNSETTLED")
+		dated = pack.std_item("_STD-BLOCK-NEG-DATED")
+		pack.scv_release(dated, prev.year, prev.month, 10)
+		on_prev = str(add_days(prev, 4))
+		pr_prev = pack.make_pr(dated, wh, 10, 12, posting_date=on_prev)
+		pack.make_dn(dated, wh, 10, posting_date=str(add_days(prev, 5)))
+		pack.make_pr(dated, wh, 50, 12)
+		eng = StdEngine(pack.COMPANY, dated)
+		check("5: setup - the previous month closes at 0, the open month at 50",
+			flt(eng.end_qty_mtd(prev.year, prev.month)) == 0 and flt(eng.end_qty_mtd(cur.year, cur.month)) == 50,
+			(eng.end_qty_mtd(prev.year, prev.month), eng.end_qty_mtd(cur.year, cur.month)))
+		month = f"{prev.year}-{prev.month:02d}"
+		msg = _refusal(lambda: _return(pr_prev, 5, posting_date=str(add_days(prev, 6))))
+		check("5: a purchase return of 5 dated in the previous month (closing 0) is refused, naming it",
+			BLOCKED in msg and month in msg, msg)
+		msg = _refusal(lambda: pack.make_dn(dated, wh, 5, posting_date=str(add_days(prev, 6))))
+		check("5: an issue of 5 dated in the previous month is refused, naming it", BLOCKED in msg and month in msg, msg)
+		msg = _refusal(lambda: pack.make_dn(dated, wh, 5))
+		check("5: an issue of 5 dated in the open month (50 on hand) posts", not msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")
