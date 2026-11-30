@@ -15,6 +15,13 @@ standard-cost block can refuse.
      (design-conformance R054): the previous month closes at 0 while the open
      month holds 50 - a return or an issue dated in the previous month is
      refused, naming it; an issue dated in the open month still posts
+  6  ...and every later month (R083): the previous month closes at 20, the open
+     month is issued down to 3 - a return of 5 dated in the previous month is
+     refused, naming the open month
+  7  a cancellation is held by its own date (M-2): cancelling a receipt, and a
+     sales return, dated in a previous month that closes at 0 is refused
+  8  a Stock Count that lowers the quantity is held too (M-1): a count dated in
+     the previous month that would leave the open month negative is refused
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -66,6 +73,19 @@ def _return(pr, qty, posting_date=None):
 	for r in ret.items:
 		r.qty = r.received_qty = -qty
 		r.rejected_qty = 0
+	if posting_date:
+		ret.posting_date, ret.set_posting_time = posting_date, 1
+	ret.insert(ignore_permissions=True)
+	ret.submit()
+	return ret
+
+
+def _sales_return(dn, qty, posting_date=None):
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+	ret = make_return_doc("Delivery Note", dn.name)
+	for r in ret.items:
+		r.qty = -qty
 	if posting_date:
 		ret.posting_date, ret.set_posting_time = posting_date, 1
 	ret.insert(ignore_permissions=True)
@@ -146,5 +166,62 @@ def _run():
 		check("5: an issue of 5 dated in the previous month is refused, naming it", BLOCKED in msg and month in msg, msg)
 		msg = _refusal(lambda: pack.make_dn(dated, wh, 5))
 		check("5: an issue of 5 dated in the open month (50 on hand) posts", not msg, msg)
+		open_month = f"{cur.year}-{cur.month:02d}"
+
+		# ---- 6 (R083): a later month ------------------------------------------------
+		later = pack.std_item("_STD-BLOCK-NEG-LATER")
+		pack.scv_release(later, prev.year, prev.month, 10)
+		pr_later = pack.make_pr(later, wh, 20, 12, posting_date=on_prev)
+		pack.make_dn(later, wh, 17)
+		el = StdEngine(pack.COMPANY, later)
+		check("6: setup - the previous month closes at 20, the open month at 3",
+			flt(el.end_qty_mtd(prev.year, prev.month)) == 20 and flt(el.end_qty_mtd(cur.year, cur.month)) == 3,
+			(el.end_qty_mtd(prev.year, prev.month), el.end_qty_mtd(cur.year, cur.month)))
+		msg = _refusal(lambda: _return(pr_later, 5, posting_date=str(add_days(prev, 6))))
+		check("6: a return of 5 dated in the previous month is refused, naming the open month it would empty",
+			BLOCKED in msg and open_month in msg, msg)
+
+		# ---- 7 (M-2): cancellations by their own date ----------------------------------
+		cx = pack.std_item("_STD-BLOCK-NEG-CANCEL")
+		pack.scv_release(cx, prev.year, prev.month, 10)
+		pr_cx = pack.make_pr(cx, wh, 10, 12, posting_date=on_prev)
+		dn_cx = pack.make_dn(cx, wh, 10, posting_date=str(add_days(prev, 5)))
+		sr = _sales_return(dn_cx, 4, posting_date=str(add_days(prev, 6)))
+		pack.make_dn(cx, wh, 4, posting_date=str(add_days(prev, 7)))
+		pack.make_pr(cx, wh, 50, 12)
+		ec = StdEngine(pack.COMPANY, cx)
+		check("7: setup - the previous month closes at 0, the open month at 50",
+			flt(ec.end_qty_mtd(prev.year, prev.month)) == 0 and flt(ec.end_qty_mtd(cur.year, cur.month)) == 50,
+			(ec.end_qty_mtd(prev.year, prev.month), ec.end_qty_mtd(cur.year, cur.month)))
+		on_cancel = str(add_days(prev, 8))
+
+		def cancel(doctype, name):
+			doc = frappe.get_doc(doctype, make_cancellation(doctype, name))
+			doc.posting_date, doc.set_posting_time = on_cancel, 1
+			doc.save(ignore_permissions=True)
+			doc.submit()
+
+		msg = _refusal(lambda: cancel("Purchase Receipt", pr_cx.name))
+		check("7: cancelling a receipt of 10, dated in the previous month (closing 0), is refused, naming it",
+			BLOCKED in msg and month in msg, msg)
+		msg = _refusal(lambda: cancel("Delivery Note", sr.name))
+		check("7: cancelling a sales return of 4, dated in the previous month, is refused, naming it",
+			BLOCKED in msg and month in msg, msg)
+
+		# ---- 8 (M-1): a Stock Count -----------------------------------------------------
+		ct = pack.std_item("_STD-BLOCK-NEG-COUNT")
+		pack.scv_release(ct, prev.year, prev.month, 10)
+		pack.make_pr(ct, wh, 10, 12, posting_date=on_prev)
+		pack.make_dn(ct, wh, 8)
+		count = frappe.get_doc({"doctype": "Stock Count", "company": pack.COMPANY, "posting_date": str(add_days(prev, 6)),
+			"set_posting_time": 1, "items": [{"item_code": ct, "warehouse": wh, "counted_qty": 0}]})
+
+		def submit_count():
+			count.insert(ignore_permissions=True)
+			count.submit()
+
+		msg = _refusal(submit_count)
+		check("8: a count of 0 dated in the previous month, which would leave the open month at -8, is refused",
+			BLOCKED in msg and open_month in msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")

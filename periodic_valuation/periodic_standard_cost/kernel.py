@@ -661,7 +661,8 @@ def _assert_stock_available(engine, qty_needed, on=None):
 		if engine.end_qty_mtd(y, m) - qty_needed < 0:
 			frappe.throw(
 				_("Insufficient stock for {0} in {1}-{2:02d}: negative stock is blocked for Periodic Standard Cost "
-					"items, and this posting would take that month's closing quantity below zero.").format(
+					"items, and this posting would take that month's closing quantity below zero. Date it in a month "
+					"whose stock covers it, or post the missing receipt first.").format(
 					engine.item_code, y, m
 				),
 				title=_("Negative Stock Blocked"),
