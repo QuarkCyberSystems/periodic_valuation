@@ -97,9 +97,16 @@ def _transfer_misrouted_stock(company, periods, log):
 		key = (e.item_code, e.warehouse, inv, other.account, e.period_year, e.period_month)
 		moved[key] = flt(moved.get(key, 0) + flt(e.total_sc), 2)
 
+	# what an earlier run already moved (its account_transfer events) is not moved again: a second
+	# run - by hand, or on a site with an unrelated discrepancy - would otherwise post the transfer twice
+	already = _already_transferred(company)
 	open_p = next(p for p in periods if p.status == "OPEN")
 	cost_center = frappe.get_cached_value("Company", company, "cost_center")
-	for (item, wh, inv, wrong, y, m), amount in moved.items():
+	for (item, wh, inv, wrong, y, m), amount in sorted(moved.items()):
+		pair = (item, wh, inv, wrong)
+		taken = max(min(already.get(pair, 0.0), amount), 0.0) if amount > 0 else min(max(already.get(pair, 0.0), amount), 0.0)
+		already[pair] = flt(already.get(pair, 0.0) - taken, 2)
+		amount = flt(amount - taken, 2)
 		if not amount:
 			continue
 		target = next((p for p in periods if (p.period_year, p.period_month) == (y, m)), open_p)
@@ -124,6 +131,24 @@ def _transfer_misrouted_stock(company, periods, log):
 				debit_in_account_currency=-amount if amount < 0 else 0, credit_in_account_currency=amount if amount > 0 else 0, **common)]
 		make_gl_entries(gl, merge_entries=False)
 		log[target.name].append(f"{item}: {amount} posted to {wrong} moved to {inv} ({ive.name}, {day})")
+
+
+def _already_transferred(company):
+	"""{(item, warehouse, inventory account, misrouted account): value already moved} from the
+	company's account_transfer events - the value on the inventory-account leg of each."""
+	from periodic_valuation.shared.accounts import get_inventory_account
+
+	out = {}
+	for t in frappe.get_all("Inventory Valuation Event", filters={"company": company, "is_cancelled": 0,
+			"reason_code": "account_transfer"}, fields=["name", "item_code", "warehouse"]):
+		inv = get_inventory_account(company, t.item_code, t.warehouse)
+		legs = frappe.db.sql("""SELECT account, SUM(debit - credit) v FROM `tabGL Entry`
+			WHERE valuation_event_id = %s AND is_cancelled = 0 GROUP BY account""", t.name, as_dict=True)
+		on_inv = sum(flt(l.v) for l in legs if l.account == inv)
+		for other in (l for l in legs if l.account != inv):
+			key = (t.item_code, t.warehouse, inv, other.account)
+			out[key] = flt(out.get(key, 0.0) + on_inv, 2)
+	return out
 
 
 def _rebuild_std_balances(company, periods, log):

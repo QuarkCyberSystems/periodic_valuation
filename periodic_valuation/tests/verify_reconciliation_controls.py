@@ -9,6 +9,10 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
   3  repair, condition B: a settlement of the OPEN month is reversed
   4  repair, condition C: a balance that drifted from its events is rebuilt
   5  after the repair the gate reconciles every open month
+  6  an OPEN-month transfer is dated by the period machine, not the calendar:
+     with the calendar past the open month it posts on the open period's last
+     day, never into a month with no period (design-conformance R062)
+  7  a second run moves nothing again (each pair's earlier transfers count)
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -16,7 +20,7 @@ Savepoint-rolled-back; run on the throwaway site.
 import traceback
 
 import frappe
-from frappe.utils import add_days, add_months, flt, get_first_day, getdate, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, get_last_day, getdate, nowdate
 
 from periodic_valuation.tests import uat_std_pack as pack
 
@@ -150,5 +154,47 @@ def _run():
 		check("5: the gate reconciles every open month after the repair",
 			broken != base and all(abs(v - base[k]) < 0.01 for k, v in after.items()),
 			f"base {base} broken {broken} after {after}")
+
+		# ---- 7: a second run moves nothing again ------------------------------------
+		# the transfer step itself, not the whole repair: the repair's own rollback (a discrepancy grew) would
+		# hide a second transfer, and a site with an unrelated opposite discrepancy would commit it
+		periods = [frappe.get_doc("Inventory Period", n) for n in (pp, cp)]
+		frappe.db.savepoint("dr69_second_transfer")
+		try:
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY, periods, {pp: [], cp: []})
+			again = frappe.get_all("Inventory Valuation Event", filters={"item_code": ma,
+				"reason_code": "account_transfer"}, pluck="name")
+		finally:
+			frappe.db.rollback(save_point="dr69_second_transfer")
+		check("7: a second transfer step moves the misrouted leg no second time", sorted(again) == sorted(moved),
+			(moved, again))
+
+		# ---- 6: an OPEN-month transfer, with the calendar past the open month ---------
+		mo = pack.std_item("_DR69-MISROUTED-OPEN")
+		pack.scv_release(mo, today.year, today.month, 20)
+		pro = pack.make_pr(mo, wh, 3, 20, posting_date=str(day1))
+		frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+			(other, pro.name, a.stock))
+		import frappe.utils as fu
+
+		real_nowdate = fu.nowdate
+		ahead = lambda: str(add_months(day1, 1))  # noqa: E731 - the calendar has moved into a month with no period
+		fu.nowdate = ahead
+		# a module-level `nowdate` in the repair (as before R062) is moved too, so the old dating fails here
+		own = getattr(dr69_reconcile_open_periods, "nowdate", None)
+		if own:
+			dr69_reconcile_open_periods.nowdate = ahead
+		try:
+			dr69_reconcile_open_periods.execute()
+		finally:
+			fu.nowdate = real_nowdate
+			if own:
+				dr69_reconcile_open_periods.nowdate = own
+		t = frappe.get_all("Inventory Valuation Event", filters={"item_code": mo, "reason_code": "account_transfer"},
+			fields=["name", "posting_date", "period_year", "period_month"])
+		last_day = get_last_day(day1)
+		check("6: the OPEN-month transfer posts on the open period's last day, not the calendar's today",
+			len(t) == 1 and getdate(t[0].posting_date) == getdate(last_day)
+			and (t[0].period_year, t[0].period_month) == (today.year, today.month), str(t))
 	finally:
 		frappe.db.rollback(save_point="recon_controls")
