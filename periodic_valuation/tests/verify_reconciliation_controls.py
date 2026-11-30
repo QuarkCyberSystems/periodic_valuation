@@ -291,7 +291,7 @@ def _run():
 			from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 
 			doc = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", receipt.name))
-			doc.posting_date, doc.set_posting_time = str(add_days(day1, 1)), 1
+			doc.posting_date, doc.set_posting_time = str(today), 1
 			doc.save(ignore_permissions=True)
 			doc.submit()
 
