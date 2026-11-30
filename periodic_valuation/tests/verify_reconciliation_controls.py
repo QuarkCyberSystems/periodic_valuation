@@ -78,6 +78,11 @@ def _run():
 		wh, _ = pack.ensure_company()
 		pp = pack.make_period(prev.year, prev.month, "PREV_OPEN_UNSETTLED")
 		cp = pack.make_period(today.year, today.month, "OPEN")
+		# only this suite's two months are open: a committed suite run earlier on the site (uat_std_pack) can
+		# leave a later month OPEN, which the repair would then take as the open month (rolled back below)
+		for other_open in frappe.get_all("Inventory Period", filters={"company": pack.COMPANY,
+				"status": ("in", ("OPEN", "PREV_OPEN_UNSETTLED")), "name": ("not in", (pp, cp))}, pluck="name"):
+			frappe.db.set_value("Inventory Period", other_open, "status", "SETTLED_FROZEN", update_modified=False)
 		frappe.db.set_single_value("Buying Settings", "maintain_same_rate", 0)
 		a = pack.acct()
 		other = pack.make_acc("_DR69 Fixtures", "Asset")
