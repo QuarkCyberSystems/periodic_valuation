@@ -13,6 +13,8 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
      with the calendar past the open month it posts on the open period's last
      day, never into a month with no period (design-conformance R062)
   7  a second run moves nothing again (each pair's earlier transfers count)
+  8  ...per month: one pair misrouted +200 in one month and -40 in the next is
+     not re-moved by a second run (the earlier moves are matched month by month)
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -168,6 +170,27 @@ def _run():
 			frappe.db.rollback(save_point="dr69_second_transfer")
 		check("7: a second transfer step moves the misrouted leg no second time", sorted(again) == sorted(moved),
 			(moved, again))
+
+		# ---- 8: opposite moves of one pair in two months ------------------------------
+		mm = pack.std_item("_DR69-MIXED")
+		pack.scv_release(mm, prev.year, prev.month, 20)
+		prm = pack.make_pr(mm, wh, 10, 20, posting_date=str(add_days(prev, 2)))
+		dnm = pack.make_dn(mm, wh, 2)
+		for voucher in (prm.name, dnm.name):
+			frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+				(other, voucher, a.stock))
+		dr69_reconcile_open_periods.execute()
+		first = sorted(frappe.get_all("Inventory Valuation Event", filters={"item_code": mm,
+			"reason_code": "account_transfer"}, pluck="name"))
+		frappe.db.savepoint("dr69_mixed_second")
+		try:
+			dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY, periods, {pp: [], cp: []})
+			second = sorted(frappe.get_all("Inventory Valuation Event", filters={"item_code": mm,
+				"reason_code": "account_transfer"}, pluck="name"))
+		finally:
+			frappe.db.rollback(save_point="dr69_mixed_second")
+		check("8: a pair moved +200 and -40 in two months is moved once, and not again on a second run",
+			len(first) == 2 and second == first, (first, second))
 
 		# ---- 6: an OPEN-month transfer, with the calendar past the open month ---------
 		mo = pack.std_item("_DR69-MISROUTED-OPEN")

@@ -103,13 +103,15 @@ def _transfer_misrouted_stock(company, periods, log):
 	open_p = next(p for p in periods if p.status == "OPEN")
 	cost_center = frappe.get_cached_value("Company", company, "cost_center")
 	for (item, wh, inv, wrong, y, m), amount in sorted(moved.items()):
-		pair = (item, wh, inv, wrong)
-		taken = max(min(already.get(pair, 0.0), amount), 0.0) if amount > 0 else min(max(already.get(pair, 0.0), amount), 0.0)
-		already[pair] = flt(already.get(pair, 0.0) - taken, 2)
+		target = next((p for p in periods if (p.period_year, p.period_month) == (y, m)), open_p)
+		# per target month, so opposite moves of one pair in two months are each matched in their own month
+		key = (item, wh, wrong, target.period_year, target.period_month)
+		prior = already.get(key, 0.0)
+		taken = max(min(prior, amount), 0.0) if amount > 0 else min(max(prior, amount), 0.0)
+		already[key] = flt(prior - taken, 2)
 		amount = flt(amount - taken, 2)
 		if not amount:
 			continue
-		target = next((p for p in periods if (p.period_year, p.period_month) == (y, m)), open_p)
 		# the OPEN month's day as the period machine sees it, never the calendar's: on a site whose
 		# calendar has moved past its open month, today would post into a month with no period
 		day = current_period_day(company) if target.status == "OPEN" else _month_end(target)
@@ -134,20 +136,16 @@ def _transfer_misrouted_stock(company, periods, log):
 
 
 def _already_transferred(company):
-	"""{(item, warehouse, inventory account, misrouted account): value already moved} from the
-	company's account_transfer events - the value on the inventory-account leg of each."""
-	from periodic_valuation.shared.accounts import get_inventory_account
-
+	"""{(item, warehouse, misrouted account, year, month): value already moved} from the company's
+	account_transfer events. A transfer credits the misrouted account by what it moved, so the value is
+	read off that leg - not off today's inventory account, which may differ from the transfer's."""
 	out = {}
 	for t in frappe.get_all("Inventory Valuation Event", filters={"company": company, "is_cancelled": 0,
-			"reason_code": "account_transfer"}, fields=["name", "item_code", "warehouse"]):
-		inv = get_inventory_account(company, t.item_code, t.warehouse)
-		legs = frappe.db.sql("""SELECT account, SUM(debit - credit) v FROM `tabGL Entry`
-			WHERE valuation_event_id = %s AND is_cancelled = 0 GROUP BY account""", t.name, as_dict=True)
-		on_inv = sum(flt(l.v) for l in legs if l.account == inv)
-		for other in (l for l in legs if l.account != inv):
-			key = (t.item_code, t.warehouse, inv, other.account)
-			out[key] = flt(out.get(key, 0.0) + on_inv, 2)
+			"reason_code": "account_transfer"}, fields=["name", "item_code", "warehouse", "period_year", "period_month"]):
+		for leg in frappe.db.sql("""SELECT account, SUM(debit - credit) v FROM `tabGL Entry`
+				WHERE valuation_event_id = %s AND is_cancelled = 0 GROUP BY account""", t.name, as_dict=True):
+			key = (t.item_code, t.warehouse, leg.account, t.period_year, t.period_month)
+			out[key] = flt(out.get(key, 0.0) - flt(leg.v), 2)
 	return out
 
 
