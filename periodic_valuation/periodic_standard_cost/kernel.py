@@ -201,7 +201,7 @@ def _post_transfer_std(controller, out_sle, in_sle):
 	out_wh, in_wh = out_sle.get("warehouse"), in_sle.get("warehouse")
 	eng_out = StdEngine(company, item_code, out_wh)
 	eng_in = StdEngine(company, item_code, in_wh)
-	scv_out = get_active_standard_cost(company, item_code, out_wh, posting_date)
+	scv_out = _transfer_standard(eng_out, out_wh, posting_date)
 	sc_out = flt(scv_out.standard_cost)
 	transfer = {"reason_code": "transfer"}
 
@@ -221,7 +221,7 @@ def _post_transfer_std(controller, out_sle, in_sle):
 
 	clearing = _transfer_clearing_account(company)
 	_block_negative_stock(eng_out, qty)
-	scv_in = get_active_standard_cost(company, item_code, in_wh, posting_date)
+	scv_in = _transfer_standard(eng_in, in_wh, posting_date)
 	sc_in = flt(scv_in.standard_cost)
 	legs = (
 		(eng_out, out_sle, -qty, sc_out, None, scv_out, ("Issue (BY)", "Issue (BD)", "Iss")),
@@ -238,6 +238,22 @@ def _post_transfer_std(controller, out_sle, in_sle):
 			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today)
 		else:
 			_bridge_release_switch(eng, posting_date, signed, sc, source, today)
+
+
+def _transfer_standard(engine, warehouse, day):
+	"""The leg's released standard; for an item valued per warehouse the
+	refusal names the warehouse that has none."""
+	try:
+		return get_active_standard_cost(engine.company, engine.item_code, warehouse, day)
+	except frappe.ValidationError:
+		if not engine.include_warehouse:
+			raise
+		frappe.clear_last_message()
+		frappe.throw(
+			_("{0} has no released standard cost for warehouse {1} on {2}. Release one for that warehouse "
+				"before transferring.").format(engine.item_code, warehouse, day),
+			title=_("No Standard Cost"),
+		)
 
 
 def _transfer_clearing_account(company):
@@ -301,14 +317,19 @@ def _post_cancellation_std(controller, engine, sle, period):
 	orig_detail = row and (
 		row.get("purchase_receipt_item") or row.get("dn_detail") or row.get("delivery_note_item")
 	)
-	if orig_detail and not frappe.db.exists(controller.doctype + " Item", {"name": orig_detail, "parent": original}):
+	positional = controller.doctype == "Stock Entry" and not orig_detail
+	if positional or (orig_detail and not frappe.db.exists(controller.doctype + " Item", {"name": orig_detail, "parent": original})):
+		# a Stock Entry's Cancellation rows carry no link to the original's rows
+		# (a two-row entry reversed both rows on its first row and refused the
+		# second, "already reversed" - TSK-2026-01165 testing); like an
+		# un-return (DR-72), below, its own row is the one at the same position
 		# an un-return (DR-72) is the return's copy: its row link names the
 		# GRAND-original's row, not the return's; the return's own row is the
 		# one at the same position (copy_doc keeps the order)
 		rows = controller.get("items") or []
 		position = next((i for i, x in enumerate(rows) if x.name == detail), None)
-		originals_rows = frappe.get_all(controller.doctype + " Item", filters={"parent": original},
-			pluck="name", order_by="idx")
+		child = "Stock Entry Detail" if controller.doctype == "Stock Entry" else controller.doctype + " Item"
+		originals_rows = frappe.get_all(child, filters={"parent": original}, pluck="name", order_by="idx")
 		orig_detail = originals_rows[position] if position is not None and position < len(originals_rows) else None
 	filters = {
 		"source_doctype": controller.doctype, "source_docname": original,
@@ -352,8 +373,10 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# issue's own cost) - not as a mirror netting this period's issues. Its
 	# backdate bridge, if it had one, stays: it is part of what the issue
 	# cost, and SR - Future reverses that cost in full
+	# (a transfer's out-leg is not consumption: it is reversed exactly, with
+	# its other leg, below)
 	if len(primaries) == 1 and primaries[0].std_trans in ISSUE_PRIMARIES \
-			and earlier_period(engine, primaries[0], cd):
+			and primaries[0].reason_code != "transfer" and earlier_period(engine, primaries[0], cd):
 		orig = primaries[0]
 		# linked to the issue by reference, not as an exact reversal (it is
 		# priced at today's standard); a second Cancellation of the document is
@@ -386,7 +409,10 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# value booked with the movement: the movement itself and any reversed
 	# companion that lands in the same month (as before); a companion that
 	# lands in a later month restates that month's balance there
-	value = -sum(flt(r.total_sc) for r in primaries) - sum(
+	# (other_mirrors are the reversing events - already negated - so they are
+	# added: subtracting them left a cancelled backdated receipt's bridge in
+	# the balance, qty 0 with value, found in TSK-2026-01165 testing)
+	value = -sum(flt(r.total_sc) for r in primaries) + sum(
 		flt(m.total_sc) for m in other_mirrors if same(m)) if primaries else -sum(flt(r.total_sc) for r in orig_rows)
 
 	scope = ScopeState(engine.company, engine.item_code, sle.get("warehouse"))

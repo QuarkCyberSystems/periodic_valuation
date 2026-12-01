@@ -171,6 +171,16 @@ def get_all_inventory_accounts(company, ipb_rows):
 		account = get_inventory_account(company, row.item_code, row.warehouse or None)
 		if account:
 			accounts.add(account)
+		if not row.warehouse:
+			# a company-scope item still posts each warehouse's movements to that
+			# warehouse's own inventory account when one is set per warehouse
+			# (found when testing STD transfers, TSK-2026-01165)
+			item_group = frappe.get_cached_value("Item", row.item_code, "item_group")
+			for table, parent in (("Item Default Warehouse Account", row.item_code),
+					("Item Group Default Warehouse Account", item_group)):
+				if parent:
+					accounts.update(a for a in frappe.get_all(table, filters={"parent": parent, "company": company},
+						pluck="default_inventory_account") if a)
 	return accounts
 
 
