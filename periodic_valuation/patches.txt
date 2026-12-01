@@ -28,3 +28,4 @@ periodic_valuation.patches.v1_0.dr69_reconcile_open_periods
 periodic_valuation.patches.v1_0.dr70_since_zero_counter
 periodic_valuation.patches.v1_0.refresh_std_pools_after_value_cancellation
 periodic_valuation.patches.v1_0.std_revaluation_split
+periodic_valuation.patches.v1_0.std_invoice_diff_reason

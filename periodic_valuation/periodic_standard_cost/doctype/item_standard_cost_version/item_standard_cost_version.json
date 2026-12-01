@@ -59,7 +59,9 @@
    "fieldname": "warehouse",
    "fieldtype": "Link",
    "label": "Warehouse",
-   "options": "Warehouse"
+   "options": "Warehouse",
+   "in_list_view": 1,
+   "in_standard_filter": 1
   },
   {
    "fieldname": "cb1",

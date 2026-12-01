@@ -849,10 +849,13 @@ def on_purchase_invoice_submit_std(doc, item, pr_row):
 	engine = StdEngine(doc.company, item.item_code, pr_row.warehouse)
 	scv = get_active_standard_cost(doc.company, item.item_code, pr_row.warehouse, doc.posting_date)
 	srbnb = frappe.get_cached_value("Company", doc.company, "stock_received_but_not_billed")
+	# booked on the LC route (the variance pool), but it is an invoice price
+	# difference, not a landed cost (client ticket TSK-2026-01165 point 5)
 	ive = engine.post(trans="LC", posting_date=doc.posting_date,
 		source=("Purchase Invoice", doc.name, item.name),
 		t_sc_override=0, t_ac_override=price_component, cost_version=scv.name, post_gl=False,
-		exchange_rate_at_receipt=receipt_fx, fx_variance=fx_variance)
+		exchange_rate_at_receipt=receipt_fx, fx_variance=fx_variance,
+		extra={"reason_code": "invoice_diff"})
 	engine._post_gl(ive, "LC", 0, price_component, offset_override=srbnb, fx_variance=fx_variance)
 
 

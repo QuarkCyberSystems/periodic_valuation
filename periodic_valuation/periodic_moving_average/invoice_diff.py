@@ -168,7 +168,10 @@ def _reverse_source_events(doc, original, source_doctype="Purchase Invoice"):
 		# posted) credits PRD instead of stranding negative inventory.
 		removal = -flt(orig.value_delta)
 		prd_excess = 0.0
-		if orig.reason_code in ("invoice_diff", "fx_adjust") and removal < 0:
+		# a Moving Average invoice difference; a standard-cost one (std_trans
+		# set, labelled invoice_diff since TSK-2026-01165) is mirrored exactly
+		map_diff = orig.reason_code in ("invoice_diff", "fx_adjust") and not orig.std_trans
+		if map_diff and removal < 0:
 			scope_wh = orig.warehouse if frappe.get_cached_value(
 				"Item", orig.item_code, "valuation_includes_warehouse") else ""
 			row = frappe.get_all("Inventory Period Balance",
@@ -197,9 +200,9 @@ def _reverse_source_events(doc, original, source_doctype="Purchase Invoice"):
 				"source_detail_name": orig.source_detail_name,
 				"reason_code": "cancellation", "std_trans": orig.std_trans,
 				"qty_basis": 0,
-				"value_delta": removal if orig.reason_code in ("invoice_diff", "fx_adjust") else -flt(orig.value_delta),
+				"value_delta": removal if map_diff else -flt(orig.value_delta),
 				"prd_amount": prd_excess,
-				"inventory_portion": removal if orig.reason_code in ("invoice_diff", "fx_adjust") else -flt(orig.inventory_portion),
+				"inventory_portion": removal if map_diff else -flt(orig.inventory_portion),
 				"expense_portion": -flt(orig.expense_portion),
 				"fx_variance": -flt(orig.fx_variance),
 				"total_sc": -flt(orig.total_sc or 0), "total_ac": -flt(orig.total_ac or 0),
@@ -222,7 +225,7 @@ def _reverse_source_events(doc, original, source_doctype="Purchase Invoice"):
 			company=doc.company, remarks=_("Exact reversal of {0}").format(orig.name))
 		refresh_event_pools(mirror)
 
-		if flt(orig.value_delta) and orig.reason_code in ("invoice_diff", "fx_adjust"):
+		if flt(orig.value_delta) and map_diff:
 			period = assert_posting_allowed(doc.company, doc.posting_date)
 			scope = ScopeState(doc.company, orig.item_code, orig.warehouse)
 			ipb = scope.load(period)
