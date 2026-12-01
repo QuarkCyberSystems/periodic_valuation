@@ -25,6 +25,14 @@ bench --site <site> execute periodic_valuation.tests.verify_std_warehouse_transf
      the legs post as Issue (BD) / REC (BD) and the target's bridge carries
      its 20 units to today's 15 (REC (BD) - Rev +60)
   E  the period-close gates stay green (event / GL identity, no orphans)
+  F  two rows of one item in one transfer post per row, and the transfer's
+     Cancellation reverses each row once
+  G  a previous-month transfer cancelled this month with the standards
+     changed: an exact reversal of both legs (no SR - Future), the source
+     back to 50 at today's 11 = 550, the target 0 / 0, the GL net zero
+  H  company scope with a per-warehouse inventory account: the GL moves the
+     value between the two accounts and the identity gate stays green
+  I  a warehouse-scope transfer into a warehouse without a standard names it
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -227,5 +235,80 @@ def _run():
 			ident, orph = assert_event_gl_identity(period), assert_no_orphans(period)
 			check(f"E: {d0.year}-{d0.month:02d} gates green (identity, orphans)",
 				ident["ok"] and orph["no_orphan_gl"] and orph["no_orphan_events"], f"{ident} {orph}")
+		# ---- F ------------------------------------------------------------------
+		f = pack.std_item("_STD-WHT-F")
+		frappe.db.set_value("Item", f, "valuation_includes_warehouse", 1)
+		_scv(f, wh, cur, 10)
+		_scv(f, wh2, cur, 12)
+		pack.make_pr(f, wh, 30, 10)
+		se_f = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer", "company": pack.COMPANY,
+			"posting_date": nowdate(), "set_posting_time": 1,
+			"items": [{"item_code": f, "qty": 10, "s_warehouse": wh, "t_warehouse": wh2},
+				{"item_code": f, "qty": 15, "s_warehouse": wh, "t_warehouse": wh2}]})
+		se_f.insert(ignore_permissions=True)
+		se_f.submit()
+		check("F: two rows post per row (source 5 left, target 25 at 12 = 300)",
+			(flt(_row(f, wh, cur).closing_qty), flt(_row(f, wh2, cur).closing_value)) == (5, 300))
+		msg = ""
+		try:
+			cx_f = frappe.get_doc("Stock Entry", make_cancellation("Stock Entry", se_f.name))
+			cx_f.submit()
+		except frappe.ValidationError as e:
+			msg = str(e)
+		check("F: the two-row Cancellation reverses each row once (source 30, target 0)",
+			not msg and (flt(_row(f, wh, cur).closing_qty), flt(_row(f, wh2, cur).closing_qty)) == (30, 0), msg)
+
+		# ---- G ------------------------------------------------------------------
+		g = pack.std_item("_STD-WHT-G")
+		frappe.db.set_value("Item", g, "valuation_includes_warehouse", 1)
+		for w, a_sc, b_sc in ((wh, 10, 11), (wh2, 12, 15)):
+			_scv(g, w, prev, a_sc)
+			_scv(g, w, cur, b_sc)
+		pack.make_pr(g, wh, 50, 10, posting_date=str(add_days(prev, 1)))
+		se_g = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer", "company": pack.COMPANY,
+			"posting_date": str(add_days(prev, 3)), "set_posting_time": 1,
+			"items": [{"item_code": g, "qty": 20, "s_warehouse": wh, "t_warehouse": wh2}]})
+		se_g.insert(ignore_permissions=True)
+		se_g.submit()
+		cx_g = frappe.get_doc("Stock Entry", make_cancellation("Stock Entry", se_g.name))
+		cx_g.submit()
+		trans = {e.std_trans for e in frappe.get_all("Inventory Valuation Event", filters={"source_docname": cx_g.name},
+			fields=["std_trans"])}
+		src, tgt = _row(g, wh, cur), _row(g, wh2, cur)
+		check("G: an exact reversal of both legs, no SR - Future", "SR - Future" not in trans, trans)
+		check("G: source back to 50 at 11 = 550, target 0 / 0",
+			(flt(src.closing_qty), flt(src.closing_value), flt(tgt.closing_qty), flt(tgt.closing_value)) == (50, 550, 0, 0),
+			f"{src} / {tgt}")
+		net = {}
+		for v in (se_g.name, cx_g.name):
+			for a, x in _gl(v).items():
+				net[a] = round(net.get(a, 0) + x, 2)
+		check("G: the transfer and its Cancellation net to zero in the GL", not any(net.values()), net)
+
+		# ---- H ------------------------------------------------------------------
+		h = pack.std_item("_STD-WHT-H")
+		pack.scv_release(h, cur.year, cur.month, 10)
+		other = pack.make_acc("STD Stock Wh2", "Asset", "Stock")
+		item = frappe.get_doc("Item", h)
+		item.append("item_default_warehouse_accounts", {"company": pack.COMPANY, "warehouse": wh2,
+			"default_inventory_account": other})
+		item.save(ignore_permissions=True)
+		pack.make_pr(h, wh, 50, 10)
+		se_h = _transfer(h, 20, wh, wh2)
+		gh = _gl(se_h.name)
+		check("H: company scope, own account per warehouse - GL moves 200 between the accounts",
+			gh == {get_inventory_account(pack.COMPANY, h, wh): -200, other: 200}, gh)
+		period = frappe.get_doc("Inventory Period", frappe.db.get_value("Inventory Period",
+			{"company": pack.COMPANY, "period_year": cur.year, "period_month": cur.month}))
+		check("H: the identity gate stays green", assert_event_gl_identity(period)["ok"],
+			assert_event_gl_identity(period))
+
+		# ---- I ------------------------------------------------------------------
+		i_item = pack.std_item("_STD-WHT-I")
+		frappe.db.set_value("Item", i_item, "valuation_includes_warehouse", 1)
+		_scv(i_item, wh, cur, 10)
+		pack.make_pr(i_item, wh, 10, 10)
+		msg = _refusal(lambda: _transfer(i_item, 5, wh, wh2))
+		check("I: a target warehouse without a standard is named", wh2 in msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_wh_transfer")
