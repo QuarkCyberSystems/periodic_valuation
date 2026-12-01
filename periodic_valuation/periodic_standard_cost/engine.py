@@ -264,7 +264,7 @@ def std_reason_code(trans, reversal_of=None):
 	return {
 		"Beg": "opening", "Rec": "receipt", "REC (BD)": "receipt", "REC (BY)": "receipt",
 		"Iss": "issue", "Issue (BD)": "issue", "Issue (BY)": "issue",
-		"PR": "purchase_return", "SR": "sales_return", "LC": "landed_cost",
+		"PR": "purchase_return", "SR": "sales_return", "LC": "landed_cost", "TR": "transfer",
 		"SR - Future": "previous_period_return", "Rev Fut-Re": "previous_return_adjust",
 		"SC+": "count_diff", "SC-": "count_diff",
 		"Rev Beg": "revaluation", "REV In": "revaluation", "REV out": "revaluation",
@@ -593,6 +593,11 @@ class StdEngine:
 			return [(a.stock, s), (a.ppv, u - s), (offset_override or a.grir, -u)]
 		if trans == "SR":
 			return [(a.stock, s), (a.customer_cogs, -s)]
+		if trans == "TR":
+			# company-scope transfer between warehouses on different inventory
+			# accounts: each leg moves its own warehouse's account against the
+			# transfer clearing account (nets to zero on the transfer)
+			return [(a.stock, s), (offset_override, -s)] if offset_override else []
 		if trans == "LC":
 			return [(a.ppv, u), (offset_override or a.grir, -u)]
 		if trans == "SC+":

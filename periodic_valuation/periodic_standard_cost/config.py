@@ -63,6 +63,10 @@ TRANS_FLAGS = {
 	# DR-73: a return dated in the previous open period, bridged into the
 	# current one (as REC (BD) - Rev; signed by direction)
 	"Return - Rev":       Flags("In",  1, 0, 0, 0, 1),
+	# a warehouse transfer of a company-scope item (TSK-2026-01165 point 4):
+	# stock moves between two warehouses of one valuation scope - no
+	# settlement quantity, no variance (plan test case 29)
+	"TR":                 Flags("",    0, 0, 0, 0, 0),
 	"Sett":               Flags("",    0, 0, 1, 0, 0),
 	"Sett - Rev":         Flags("",    0, 0, 1, 0, 0),
 	"Sett - Reverse":     Flags("",    0, 0, 1, 0, 0),
