@@ -10,7 +10,9 @@ Period Balance so reports and the reconciliation gate keep working (DR-02).
 Intent classification:
 - Purchase Receipt            -> Rec           (is_return -> PR)
 - Delivery Note / SI stock    -> Iss           (is_return -> SR)
-- Stock Entry receipt/issue   -> Rec / Iss     (transfers unsupported in v1)
+- Stock Entry receipt/issue   -> Rec / Iss
+- Stock Entry transfer        -> TR (company scope) / Iss + Rec at each
+                                 warehouse's standard (warehouse scope)
 - backdated cross-month       -> REC (BD) / Issue (BD) + companion (Rule B)
 - backdated cross-FY          -> REC (BY) / Issue (BY) + companion
 - Landed Cost Voucher         -> LC            (via the shared LCV hook)
@@ -67,17 +69,15 @@ def post_via_std_kernel(controller, sl_entries):
 		sl_entries,
 		key=lambda s: (s.get("item_code"), s.get("warehouse") or "", str(s.get("posting_date"))),
 	)
+	# a warehouse transfer's two legs (one row, one negative and one positive
+	# stock-ledger row) post together (client ticket TSK-2026-01165 point 4;
+	# client design 5.8, plan "Transfer between valuation areas")
+	from periodic_valuation.periodic_moving_average.kernel import _pair_transfers
+
+	pairs, entries = _pair_transfers(controller, entries)
+	for out_sle, in_sle in pairs:
+		_post_transfer_std(controller, out_sle, in_sle)
 	for sle in entries:
-		if controller.doctype == "Stock Entry":
-			row = next(
-				(x for x in controller.get("items") or [] if x.name == sle.get("voucher_detail_no")),
-				None,
-			)
-			if row is not None and row.get("s_warehouse") and row.get("t_warehouse"):
-				frappe.throw(
-					_("Warehouse transfers are not supported for Periodic Standard Cost items in this release."),
-					title=_("Not Supported"),
-				)
 		_post_entry(controller, sle, is_return)
 
 
@@ -173,6 +173,84 @@ def _post_entry(controller, sle, is_return):
 		_bridge_release_switch(engine, posting_date, qty, sc, source, today)
 
 
+def _post_transfer_std(controller, out_sle, in_sle):
+	"""Warehouse transfer of a standard-cost item (client design 5.8; plan
+	"Transfer between valuation areas"; test case 29).
+
+	Company scope (Valuation Includes Warehouse off): one valuation scope, so
+	the move is physical - a TR event on each leg (zero flags: no settlement
+	quantity, no variance), the stock ledger moves the value between the two
+	warehouses at the standard, and the inventory GL moves only when the two
+	warehouses use different inventory accounts.
+
+	Warehouse scope (on): two scopes, two legs. The source issues at its
+	standard and the target receives at its own standard with the source
+	standard as its actual cost, both against the Stock Transfer Clearing
+	Account; the difference q x (source - target standard) is the transfer
+	variance, in the target's PPV pool and settled with it. Each leg follows
+	its scope's rules as an issue / a receipt does: Block Negative Stock on
+	the source, the backdate label and current-period bridge, the release
+	switch bridge."""
+	company = controller.company
+	item_code = out_sle.get("item_code")
+	qty = flt(in_sle.get("actual_qty"))
+	posting_date = getdate(out_sle.get("posting_date"))
+	period = assert_posting_allowed(company, posting_date)
+	source = (controller.doctype, controller.name, out_sle.get("voucher_detail_no"))
+	today = current_period_day(company)
+	out_wh, in_wh = out_sle.get("warehouse"), in_sle.get("warehouse")
+	eng_out = StdEngine(company, item_code, out_wh)
+	eng_in = StdEngine(company, item_code, in_wh)
+	scv_out = get_active_standard_cost(company, item_code, out_wh, posting_date)
+	sc_out = flt(scv_out.standard_cost)
+	transfer = {"reason_code": "transfer"}
+
+	if not eng_out.include_warehouse:
+		from periodic_valuation.shared.accounts import get_inventory_account
+
+		clearing = None
+		if get_inventory_account(company, item_code, out_wh) != get_inventory_account(company, item_code, in_wh):
+			clearing = _transfer_clearing_account(company)
+		for eng, sle, sign in ((eng_out, out_sle, -1), (eng_in, in_sle, 1)):
+			eng.post(trans="TR", posting_date=posting_date, qty=qty, sc=sc_out, source=source,
+				cost_version=scv_out.name, qty_adj_override=sign * qty, post_gl=bool(clearing),
+				offset_account=clearing, extra=transfer)
+			_write_sle_and_state(controller, eng, sle, period, sign * qty, sc_out, r2(sign * qty * sc_out),
+				scv_name=scv_out.name, bucket="transfer")
+		return
+
+	clearing = _transfer_clearing_account(company)
+	_block_negative_stock(eng_out, qty)
+	scv_in = get_active_standard_cost(company, item_code, in_wh, posting_date)
+	sc_in = flt(scv_in.standard_cost)
+	legs = (
+		(eng_out, out_sle, -qty, sc_out, None, scv_out, ("Issue (BY)", "Issue (BD)", "Iss")),
+		(eng_in, in_sle, qty, sc_in, sc_out, scv_in, ("REC (BY)", "REC (BD)", "Rec")),
+	)
+	for eng, sle, signed, sc, ac, scv, names in legs:
+		cross_month, cross_fy = _backdate_class(eng, posting_date, today, period)
+		trans = names[0] if (cross_month and cross_fy) else (names[1] if cross_month else names[2])
+		eng.post(trans=trans, posting_date=posting_date, qty=qty, sc=sc, ac=ac, source=source,
+			cost_version=scv.name, offset_account=clearing, extra=transfer)
+		_write_sle_and_state(controller, eng, sle, period, signed, sc, r2(signed * sc), scv_name=scv.name,
+			bucket=bucket_of(trans))
+		if cross_month:
+			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today)
+		else:
+			_bridge_release_switch(eng, posting_date, signed, sc, source, today)
+
+
+def _transfer_clearing_account(company):
+	account = get_std_setting(company, "transfer_clearing_account")
+	if not account:
+		frappe.throw(
+			_("Set the Stock Transfer Clearing Account in Periodic Standard Cost Settings for {0} to transfer "
+				"standard-cost items between warehouses with different inventory accounts or standards.").format(company),
+			title=_("Missing Configuration"),
+		)
+	return account
+
+
 def _post_opening_std(controller, sle):
 	"""Beg producer (M12): Stock Reconciliation is the go-live opening lever
 	for a scope with NO valuation history. Per the workbook's Beg row: qty at
@@ -239,7 +317,12 @@ def _post_cancellation_std(controller, engine, sle, period):
 	}
 	if orig_detail:
 		filters["source_detail_name"] = orig_detail
-	originals = frappe.get_all("Inventory Valuation Event", filters=filters, pluck="name")
+	rows = frappe.get_all("Inventory Valuation Event", filters=filters, fields=["name", "warehouse", "reason_code"])
+	# a transfer's two legs share the row: each leg of the Cancellation
+	# reverses the events of its own warehouse (TSK-2026-01165 point 4)
+	if any(r.reason_code == "transfer" for r in rows):
+		rows = [r for r in rows if r.warehouse == sle.get("warehouse")]
+	originals = [r.name for r in rows]
 	if not originals:
 		frappe.throw(_("No STD valuation events found for {0} to reverse.").format(original))
 
@@ -336,7 +419,7 @@ def _post_cancellation_std(controller, engine, sle, period):
 
 	if primaries and primaries[0].std_trans in PREVIOUS_RETURN_FAMILY:
 		uncount_reversed_later(engine, primaries[0], primaries[0].qty_adj)
-	if qty and primaries:
+	if qty and primaries and primaries[0].std_trans != "TR":
 		_revalue_returned_quantity(engine, controller, sle, source, primaries[0], qty, cd, mirror_period,
 			other_mirrors)
 	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company))
@@ -680,11 +763,15 @@ def bucket_of(trans):
 		return "issue"
 	if trans in PREVIOUS_RETURN_FAMILY:
 		return "previous_return"
+	if trans == "TR":
+		return "transfer"
 	return None
 
 
 def _book_bucket(ipb, bucket, qty, value):
 	"""qty / value are the signed stock movement (+ in, - out)."""
+	if bucket == "transfer":
+		return  # a company-scope transfer moves stock between warehouses, not in or out of the scope
 	if bucket == "previous_return":
 		ipb.reversed_from_previous_qty = flt(ipb.reversed_from_previous_qty) + qty
 		ipb.reversed_from_previous_value = r2(flt(ipb.reversed_from_previous_value) + value)
