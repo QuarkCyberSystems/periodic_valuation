@@ -70,7 +70,7 @@ def _reopen(item, prev, sp, sc, warehouse=None):
 def _events(doc, item=None):
 	return frappe.get_all("Inventory Valuation Event", filters={"source_docname": doc.name, "is_cancelled": 0,
 		**({"item_code": item} if item else {})},
-		fields=["name", "std_trans", "total_sc", "period_year", "period_month", "warehouse", "reversal_of"],
+		fields=["name", "std_trans", "total_sc", "total_ac", "period_year", "period_month", "warehouse", "reversal_of"],
 		order_by="creation")
 
 
@@ -108,6 +108,7 @@ def _scv(item, wh, d, sc):
 def _run():
 	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 	from periodic_valuation.periodic_standard_cost import kernel
+	from periodic_valuation.shared.accounts import get_inventory_account
 
 	cur = get_first_day(getdate(nowdate()))
 	prev = add_months(cur, -1)
@@ -204,6 +205,14 @@ def _run():
 			("Iss", -2400) in src and ("Issue (BD) - Rev", 400) in src, src)
 		check("F: the target (not reopened) keeps REC (BD) with its -200 companion",
 			("REC (BD)", 2400) in tgt and ("REC (BD) - Rev", -200) in tgt, tgt)
+		# DR-77: the source's bridge of the moved units is the target's transfer
+		# variance - clearing account, then PPV in the target's pool
+		bridge = next(e for e in ev if e.warehouse == wh and e.std_trans == "Issue (BD) - Rev")
+		ppv = frappe.db.get_value("Periodic Standard Cost Settings", settings, "ppv_account")
+		lc = [flt(e.total_ac) for e in ev if e.warehouse == wh2 and e.std_trans == "LC"]
+		check("F: the source's bridge goes through the clearing account to the target's transfer variance (-400)",
+			pack.gl_net(event=bridge.name) == {clearing: -400, get_inventory_account(pack.COMPANY, iff, wh): 400}
+			and lc == [-400], (pack.gl_net(event=bridge.name), lc))
 		check("F: the source closes 6 x 500 and the target 4 x 550 in the current month",
 			_row(iff, cur, wh) == (6, 3000) and _row(iff, cur, wh2) == (4, 2200),
 			(_row(iff, cur, wh), _row(iff, cur, wh2)))
