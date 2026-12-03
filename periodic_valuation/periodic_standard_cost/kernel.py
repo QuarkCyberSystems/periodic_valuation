@@ -30,6 +30,7 @@ from periodic_valuation.periodic_standard_cost.engine import (
 	get_active_standard_cost,
 	get_std_setting,
 	r2,
+	transfer_target,
 )
 from periodic_valuation.shared.immutable import KERNEL_FLAG
 from periodic_valuation.shared.periods import assert_posting_allowed, current_period_day, is_backdate_period
@@ -226,10 +227,10 @@ def _post_transfer_std(controller, out_sle, in_sle):
 	scv_in = _transfer_standard(eng_in, in_wh, posting_date)
 	sc_in = flt(scv_in.standard_cost)
 	legs = (
-		(eng_out, out_sle, -qty, sc_out, None, scv_out, ("Issue (BY)", "Issue (BD)", "Iss")),
-		(eng_in, in_sle, qty, sc_in, sc_out, scv_in, ("REC (BY)", "REC (BD)", "Rec")),
+		(eng_out, out_sle, -qty, sc_out, None, scv_out, ("Issue (BY)", "Issue (BD)", "Iss"), in_wh),
+		(eng_in, in_sle, qty, sc_in, sc_out, scv_in, ("REC (BY)", "REC (BD)", "Rec"), None),
 	)
-	for eng, sle, signed, sc, ac, scv, names in legs:
+	for eng, sle, signed, sc, ac, scv, names, moved_to in legs:
 		cross_month, cross_fy = _backdate_class(eng, posting_date, today, period)
 		reopened = _reopened_late_entry(period, cross_month)
 		trans = names[0] if (cross_month and cross_fy) else (names[1] if cross_month else names[2])
@@ -238,7 +239,8 @@ def _post_transfer_std(controller, out_sle, in_sle):
 		_write_sle_and_state(controller, eng, sle, period, signed, sc, r2(signed * sc), scv_name=scv.name,
 			bucket=bucket_of(trans))
 		if cross_month or reopened:
-			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today, reopened=reopened)
+			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today, reopened=reopened,
+				moved_to=moved_to)
 		else:
 			_bridge_release_switch(eng, posting_date, signed, sc, source, today)
 
@@ -268,6 +270,35 @@ def _transfer_clearing_account(company):
 			title=_("Missing Configuration"),
 		)
 	return account
+
+
+def post_moved_revaluation(engine, target_wh, *, trans, posting_date, amount, source, sc, ac=None,
+		cost_version=None, ref="", entry_date=None):
+	"""DR-77: the revaluation of units that left `engine`'s warehouse by
+	transfer to `target_wh` - a standard change at the source after they
+	left, or the current-period bridge of a backdated transfer - is transfer
+	variance of the target, not consumption. The source row is the one an
+	issue posts (`trans`, same amount, same pools and balance effect) but
+	against the Stock Transfer Clearing Account instead of COGS Adjustment;
+	the target receives the opposite amount on the variance route (LC row,
+	reason transfer: Dr/Cr Purchase Price Variance against the clearing
+	account, in its PPV pool and settled with it), so the clearing account
+	nets to zero as it does on the transfer itself. Client design 5.8: the
+	target's variance is q x (source standard - target standard), and the
+	source standard the moved units carry is the revalued one. A target
+	month already settled takes it in the current period."""
+	clearing = _transfer_clearing_account(engine.company)
+	transfer = {"reason_code": "transfer"}
+	engine.post(trans=trans, posting_date=posting_date, source=source, ref=ref, sc=sc, ac=ac,
+		t_sc_override=amount, cost_version=cost_version, entry_date=entry_date, offset_account=clearing,
+		extra=transfer)
+	target = StdEngine(engine.company, engine.item_code, target_wh)
+	on = getdate(posting_date)
+	if target.is_period_locked(on.year, on.month):
+		on = backdate_entry_date(engine.company, current_period_day(engine.company))
+	scv = get_active_standard_cost(engine.company, engine.item_code, target_wh, on)
+	target.post(trans="LC", posting_date=on, source=source, ref=ref, t_sc_override=0, t_ac_override=-r2(amount),
+		cost_version=scv.name, offset_account=clearing, extra=transfer)
 
 
 def _post_opening_std(controller, sle):
@@ -486,16 +517,25 @@ def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, m
 			if (getdate(m.posting_date).year, getdate(m.posting_date).month)
 			== (month_period.period_year, month_period.period_month))
 
-	def post(trans, day, amount, sc, ac):
+	def post(trans, day, amount, sc, ac, moved_to=None):
 		amount = r2(amount)
 		if not amount:
 			return
-		engine.post(trans=trans, posting_date=day, source=source, ref=source[1], sc=sc, ac=ac,
-			t_sc_override=amount, cost_version=get_active_standard_cost(company, item, wh, day).name)
+		cost_version = get_active_standard_cost(company, item, wh, day).name
+		if moved_to:
+			post_moved_revaluation(engine, moved_to, trans=trans, posting_date=day, amount=amount, source=source,
+				sc=sc, ac=ac, cost_version=cost_version, ref=source[1])
+		else:
+			engine.post(trans=trans, posting_date=day, source=source, ref=source[1], sc=sc, ac=ac,
+				t_sc_override=amount, cost_version=cost_version)
 		book_revaluation(engine, day, amount, source, stock_uom=stock_uom)
 
 	issue_family = bucket_of(orig.std_trans) == "issue"
-	post("REV out Reverse" if issue_family else "Rev Reverse", cd, qty * (sc_orig_now - sc_orig), sc_orig_now, sc_orig)
+	# a transfer out-leg's share of the correction went to its target's
+	# transfer variance (DR-77): it comes back from there
+	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
+	post("REV out Reverse" if issue_family else "Rev Reverse", cd, qty * (sc_orig_now - sc_orig), sc_orig_now, sc_orig,
+		moved_to=moved_to)
 	post("Rev Reverse", cd, qty * (sc_cd - sc_orig_now) - returned_in(mirror_period), sc_cd, sc_orig_now)
 
 	if is_backdate_period(mirror_period):
@@ -638,14 +678,21 @@ def _reopened_late_entry(period, cross_month):
 	return not cross_month and is_backdate_period(period)
 
 
-def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, source, today, reopened=False):
+def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, source, today, reopened=False,
+		moved_to=None):
 	"""Cross-month/FY backdate companion: bridges qty x (current SC - original SC)
 	in the current period (audit-only when the SC is unchanged).
 
 	`reopened`: the plain primary of a late entry into a reopened month
 	(_reopened_late_entry). Its bridge carries the backdate companion's label
 	and posts only when the standard changed - with none to bridge the plain
-	posting stands alone, as in the workbook (V2.03 base #23)."""
+	posting stands alone, as in the workbook (V2.03 base #23).
+
+	`moved_to`: a transfer out-leg's target warehouse. Its same-year bridge
+	is the target's transfer variance, not COGS Adjustment (DR-77). The
+	cross-year bridge (Issue (BY) - Rev) only takes back the Revaluation
+	Reserve credit the new year's revaluation gave units already gone, as
+	an issue's does: it stays."""
 	if reopened:
 		cross_fy = getdate(sle.get("posting_date")).year != today.year
 		trans = {"Rec": "REC (BY)" if cross_fy else "REC (BD)",
@@ -665,11 +712,16 @@ def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, 
 	# audit chain must show the bridge was evaluated, not skipped. Dated by
 	# the Revaluation Posting Date option (STD-004, DR-59)
 	on = backdate_entry_date(engine.company, today)
-	engine.post(
-		trans=f"{trans} - Rev", posting_date=on, qty=qty,
-		sc=current.standard_cost, source=source, ref=source[1],
-		t_sc_override=companion_value, cost_version=current.name,
-	)
+	if moved_to and trans == "Issue (BD)" and companion_value:
+		post_moved_revaluation(engine, moved_to, trans="Issue (BD) - Rev", posting_date=on,
+			amount=companion_value, source=source, sc=current.standard_cost, cost_version=current.name,
+			ref=source[1])
+	else:
+		engine.post(
+			trans=f"{trans} - Rev", posting_date=on, qty=qty,
+			sc=current.standard_cost, source=source, ref=source[1],
+			t_sc_override=companion_value, cost_version=current.name,
+		)
 	if companion_value:
 		# the companion's stock leg must land in today's balance too, or the
 		# GL == movement-table identity breaks at period close; and it is
