@@ -634,7 +634,7 @@ def _reopened_late_entry(period, cross_month):
 	ticket TSK-2026-01165 point 7, 02/12/2026: MH S71, 5 units received 09/09
 	at 1,200 after September's settlement was reversed; October held 14,000
 	for 13 units at a 1,000 standard). So it is bridged like a backdate; only
-	the label stays plain."""
+	the label stays plain (DR-76)."""
 	return not cross_month and is_backdate_period(period)
 
 
