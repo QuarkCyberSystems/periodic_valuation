@@ -178,18 +178,22 @@ def uncount_reversed_later(engine, sr_event, qty):
 		_count_reversed_later(engine, orig, -abs(flt(qty)))
 
 
-def bridge_backdated_return(engine, sle, qty, sc_posted, source, today):
+def bridge_backdated_return(engine, sle, qty, sc_posted, source, today, skip_zero=False):
 	"""DR-73: a return dated in the previous open period carries into the
 	current period at its own standard; the current period's stock stands at
 	its standard, so the difference is bridged - qty (signed: + back in, -
 	out to the supplier) x (current - posted standard), Stock In Hand against
 	the Revaluation Reserve, dated by the Revaluation Posting Date option
-	(DR-59), as a backdated receipt's or issue's companion is."""
+	(DR-59), as a backdated receipt's or issue's companion is. `skip_zero`:
+	a plain return into a reopened month posts no zero bridge
+	(kernel._reopened_late_entry)."""
 	from periodic_valuation.periodic_standard_cost.kernel import book_revaluation
 
 	on = backdate_entry_date(engine.company, today)
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, on)
 	amount = r2(flt(qty) * (flt(current.standard_cost) - flt(sc_posted)))
+	if skip_zero and not amount:
+		return
 	engine.post(trans=RETURN_BRIDGE, posting_date=on, qty=abs(flt(qty)), sc=current.standard_cost, ac=sc_posted,
 		source=source, ref=source[1], t_sc_override=amount, cost_version=current.name)
 	if amount:
