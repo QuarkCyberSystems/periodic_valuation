@@ -30,3 +30,5 @@ periodic_valuation.patches.v1_0.refresh_std_pools_after_value_cancellation
 periodic_valuation.patches.v1_0.std_revaluation_split
 periodic_valuation.patches.v1_0.std_invoice_diff_reason
 periodic_valuation.patches.v1_0.std_reopened_month_bridge
+periodic_valuation.patches.v1_0.kernel_bins_from_stock_ledger
+periodic_valuation.patches.v1_0.std_settlement_carry_stock_ledger
