@@ -27,10 +27,13 @@ def execute():
 	from periodic_valuation.periodic_standard_cost.previous_period_returns import bridge_backdated_return
 	from periodic_valuation.shared.periods import current_period_day
 
-	posted = 0
+	posted = failed = 0
+	std_companies = set(frappe.get_all("Periodic Standard Cost Settings", pluck="company"))
 	periods = frappe.get_all("Inventory Period", filters={"status": "PREV_OPEN_UNSETTLED"},
 		fields=["company", "period_year", "period_month"])
 	for period in periods:
+		if period.company not in std_companies:
+			continue
 		events = frappe.get_all("Inventory Valuation Event", filters={
 			"company": period.company, "period_year": period.period_year, "period_month": period.period_month,
 			"std_trans": ("in", PLAIN), "is_cancelled": 0, "reversal_of": ("is", "not set")},
@@ -55,14 +58,22 @@ def execute():
 				stock_uom=frappe.db.get_value("Item", e.item_code, "stock_uom"))
 			source = (e.source_doctype, e.source_docname, e.source_detail_name)
 			before = frappe.db.count("Inventory Valuation Event", {"source_docname": e.source_docname})
-			if e.std_trans in ("Rec", "Iss"):
-				_post_companion_if_needed(engine, None, sle, e.std_trans, abs(flt(e.qty_adj)),
-					flt(e.standard_cost), source, today, reopened=True)
-			else:
-				bridge_backdated_return(engine, sle, flt(e.qty_adj), flt(e.standard_cost), source, today,
-					skip_zero=True)
+			frappe.db.savepoint("std_reopened_bridge_row")
+			try:
+				if e.std_trans in ("Rec", "Iss"):
+					_post_companion_if_needed(engine, None, sle, e.std_trans, abs(flt(e.qty_adj)),
+						flt(e.standard_cost), source, today, reopened=True)
+				else:
+					bridge_backdated_return(engine, sle, flt(e.qty_adj), flt(e.standard_cost), source, today,
+						skip_zero=True)
+			except Exception as exc:
+				frappe.db.rollback(save_point="std_reopened_bridge_row")
+				frappe.clear_last_message()
+				failed += 1
+				print(f"TSK-2026-01165 point 7: FAILED to bridge {e.item_code} {e.source_docname}: {exc}")
+				continue
 			if frappe.db.count("Inventory Valuation Event", {"source_docname": e.source_docname}) > before:
 				posted += 1
 				print(f"TSK-2026-01165 point 7: bridged {e.item_code} {e.std_trans} {e.source_docname} "
 					f"({flt(e.qty_adj)} at {flt(e.standard_cost)}, dated {getdate(e.posting_date)})")
-	print(f"TSK-2026-01165 point 7: {posted} late entries into reopened months bridged")
+	print(f"TSK-2026-01165 point 7: {posted} late entries into reopened months bridged, {failed} failed")
