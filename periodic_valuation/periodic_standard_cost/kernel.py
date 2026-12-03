@@ -95,6 +95,7 @@ def _post_entry(controller, sle, is_return):
 	# the current period is the OPEN Inventory Period, not the calendar month (DR-64)
 	today = current_period_day(company)
 	cross_month, cross_fy = _backdate_class(engine, posting_date, today, period)
+	reopened = _reopened_late_entry(period, cross_month)
 
 	scv = get_active_standard_cost(company, item_code, sle.get("warehouse"), posting_date)
 	sc = flt(scv.standard_cost)
@@ -162,13 +163,14 @@ def _post_entry(controller, sle, is_return):
 		# the bridge into the current period posts after the movement's own
 		# balance is written, so a later month's row it may open is seeded
 		# from a closing that already holds the movement (STD-015)
-		_post_companion_if_needed(engine, controller, sle, companion[0], companion[1], sc, source, today)
-	elif is_return and cross_month:
+		_post_companion_if_needed(engine, controller, sle, companion[0], companion[1], sc, source, today,
+			reopened=reopened)
+	elif is_return and (cross_month or reopened):
 		# DR-73: a backdated return is bridged into the current period, as a
 		# backdated receipt or issue is
 		from periodic_valuation.periodic_standard_cost.previous_period_returns import bridge_backdated_return
 
-		bridge_backdated_return(engine, sle, qty, sc, source, today)
+		bridge_backdated_return(engine, sle, qty, sc, source, today, skip_zero=reopened)
 	if not cross_month:
 		_bridge_release_switch(engine, posting_date, qty, sc, source, today)
 
@@ -229,13 +231,14 @@ def _post_transfer_std(controller, out_sle, in_sle):
 	)
 	for eng, sle, signed, sc, ac, scv, names in legs:
 		cross_month, cross_fy = _backdate_class(eng, posting_date, today, period)
+		reopened = _reopened_late_entry(period, cross_month)
 		trans = names[0] if (cross_month and cross_fy) else (names[1] if cross_month else names[2])
 		eng.post(trans=trans, posting_date=posting_date, qty=qty, sc=sc, ac=ac, source=source,
 			cost_version=scv.name, offset_account=clearing, extra=transfer)
 		_write_sle_and_state(controller, eng, sle, period, signed, sc, r2(signed * sc), scv_name=scv.name,
 			bucket=bucket_of(trans))
-		if cross_month:
-			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today)
+		if cross_month or reopened:
+			_post_companion_if_needed(eng, controller, sle, trans, qty, sc, source, today, reopened=reopened)
 		else:
 			_bridge_release_switch(eng, posting_date, signed, sc, source, today)
 
@@ -580,7 +583,9 @@ def _backdate_class(engine, posting_date, today, period):
 	(BD)/(BY) label or posts plain.
 
 	- Post-reopen late entries post PLAIN: the target period was settled and
-	  Sett-Reversed, so the coming re-settlement absorbs them - no bridge.
+	  Sett-Reversed (V2.03 base #23). The label only: the month is still the
+	  previous open period, so a standard change since is bridged into the
+	  current period (_reopened_late_entry).
 	- (BY) exists only inside the prior-FY soft-close window: the immediately
 	  previous fiscal year, before its December is live-settled. Outside the
 	  window the backdate is refused (post a current-dated correction).
@@ -618,9 +623,33 @@ def _backdate_class(engine, posting_date, today, period):
 	return cross_month, cross_fy
 
 
-def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, source, today):
+def _reopened_late_entry(period, cross_month):
+	"""A late entry into a reopened month (Sett-Reversed, no live
+	settlement): _backdate_class labels it plain, yet the month is still the
+	previous open period (DR-64).
+
+	The re-settlement does not absorb a change of standard between that month
+	and the current one: it settles the variance, not the standard. Without a
+	bridge the current period carried the units at the old standard (client
+	ticket TSK-2026-01165 point 7, 02/12/2026: MH S71, 5 units received 09/09
+	at 1,200 after September's settlement was reversed; October held 14,000
+	for 13 units at a 1,000 standard). So it is bridged like a backdate; only
+	the label stays plain."""
+	return not cross_month and is_backdate_period(period)
+
+
+def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, source, today, reopened=False):
 	"""Cross-month/FY backdate companion: bridges qty x (current SC - original SC)
-	in the current period (audit-only when the SC is unchanged)."""
+	in the current period (audit-only when the SC is unchanged).
+
+	`reopened`: the plain primary of a late entry into a reopened month
+	(_reopened_late_entry). Its bridge carries the backdate companion's label
+	and posts only when the standard changed - with none to bridge the plain
+	posting stands alone, as in the workbook (V2.03 base #23)."""
+	if reopened:
+		cross_fy = getdate(sle.get("posting_date")).year != today.year
+		trans = {"Rec": "REC (BY)" if cross_fy else "REC (BD)",
+			"Iss": "Issue (BY)" if cross_fy else "Issue (BD)"}.get(trans)
 	if trans not in ("REC (BD)", "Issue (BD)", "REC (BY)", "Issue (BY)"):
 		return
 	current = get_active_standard_cost(
@@ -630,6 +659,8 @@ def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, 
 	companion_value = r2(qty * delta)
 	if trans.startswith("Issue"):
 		companion_value = -companion_value
+	if reopened and not companion_value:
+		return
 	# zero-delta companions still post (simulators' zero-bridging rows): the
 	# audit chain must show the bridge was evaluated, not skipped. Dated by
 	# the Revaluation Posting Date option (STD-004, DR-59)
@@ -658,7 +689,8 @@ def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
 	release's revaluation. Same-month only: a cross-month backdate carries
 	its own (BD)/(BY) companion. A cancellation reverses the bridge with the
 	rest of the document's events. A late entry into a reopened month posts
-	plain with no bridge either (DR-09: its re-settlement absorbs it)."""
+	plain and is bridged like a backdate when the standard changed
+	(_reopened_late_entry)."""
 	if not qty or posting_date >= today or (posting_date.year, posting_date.month) != (today.year, today.month):
 		return
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
