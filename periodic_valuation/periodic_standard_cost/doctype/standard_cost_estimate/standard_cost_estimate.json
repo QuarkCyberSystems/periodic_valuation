@@ -9,6 +9,7 @@
  "field_order": [
   "company",
   "item_code",
+  "warehouse",
   "bom",
   "costing_variant",
   "cb1",
@@ -47,17 +48,24 @@
    "reqd": 1
   },
   {
+   "description": "For an item valued per warehouse: the warehouse whose standard cost this estimate sets. Leave blank for an item valued at company level.",
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "options": "Warehouse"
+  },
+  {
    "fieldname": "bom",
    "fieldtype": "Link",
    "label": "BOM",
    "options": "BOM"
   },
   {
+   "description": "Supplies the overhead % (when the estimate leaves it blank) and the default rate source for components without one.",
    "fieldname": "costing_variant",
    "fieldtype": "Link",
    "label": "Costing Variant",
-   "options": "Standard Cost Costing Variant",
-   "description": "Supplies the overhead % (when the estimate leaves it blank) and the default rate source for components without one."
+   "options": "Standard Cost Costing Variant"
   },
   {
    "fieldname": "cb1",
@@ -121,12 +129,12 @@
   },
   {
    "default": "0",
+   "fetch_from": "costing_variant.overhead_percent",
+   "fetch_if_empty": 1,
    "fieldname": "overhead_percent",
    "fieldtype": "Float",
    "label": "Overhead %",
-   "precision": "2",
-   "fetch_from": "costing_variant.overhead_percent",
-   "fetch_if_empty": 1
+   "precision": "2"
   },
   {
    "fieldname": "cb3",
@@ -164,7 +172,7 @@
  "is_submittable": 0,
  "istable": 0,
  "links": [],
- "modified": "2026-07-09 12:00:00.000000",
+ "modified": "2026-12-09 07:03:03.978243",
  "modified_by": "Administrator",
  "module": "Periodic Standard Cost",
  "name": "Standard Cost Estimate",

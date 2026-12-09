@@ -797,9 +797,8 @@ def book_revaluation(engine, day, amount, source, standard_cost=None, stock_uom=
 	bridges and the backdate companions."""
 	from periodic_valuation.periodic_moving_average.kernel import (
 		ScopeState,
-		ensure_physical_warehouse,
 		recompute_closing,
-		write_value_sle,
+		write_scope_value_sle,
 	)
 	from periodic_valuation.shared.periods import get_period
 
@@ -820,7 +819,7 @@ def book_revaluation(engine, day, amount, source, standard_cost=None, stock_uom=
 	if not amount:
 		return
 	_cascade_backdated_ipb(scope, period, 0, amount, source=source[:2])
-	write_value_sle(ensure_physical_warehouse(scope), ipb,
+	write_scope_value_sle(scope, ipb,
 		source=(source[0], source[1], source[2] if len(source) > 2 else None),
 		posting_date=day, value_delta=amount, stock_uom=stock_uom)
 

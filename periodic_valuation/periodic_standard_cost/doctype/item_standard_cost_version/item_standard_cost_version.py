@@ -37,6 +37,19 @@ class ItemStandardCostVersion(Document):
 
 		include_wh = frappe.get_cached_value("Item", self.item_code, "valuation_includes_warehouse")
 		self.warehouse = self.warehouse if include_wh else None
+		# an item valued per warehouse is priced warehouse by warehouse: a
+		# version without one would price the warehouses' movements while its
+		# release revalues none of their stock (client ticket TSK-2026-01150,
+		# 07/12/2026: MH S73's transfer priced at a blank 3,000 instead of the
+		# warehouses' 500 / 300). Checked when a version is made or released,
+		# so one already on the books can still be superseded.
+		if include_wh and not self.warehouse and (
+				self.is_new() or (self.status == "RELEASED" and self.has_value_changed("status"))):
+			frappe.throw(
+				_("{0} is valued per warehouse: choose the Warehouse this standard cost is for.").format(
+					self.item_code),
+				title=_("Warehouse Required"),
+			)
 
 		# DR-23: a release may not target a frozen month. A version re-stamped
 		# under the DR-50 amendment was released while its valid-from month was

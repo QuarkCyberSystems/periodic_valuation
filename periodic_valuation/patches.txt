@@ -32,3 +32,4 @@ periodic_valuation.patches.v1_0.std_invoice_diff_reason
 periodic_valuation.patches.v1_0.std_reopened_month_bridge
 periodic_valuation.patches.v1_0.kernel_bins_from_stock_ledger
 periodic_valuation.patches.v1_0.std_settlement_carry_stock_ledger
+periodic_valuation.patches.v1_0.std_value_rows_across_warehouses
