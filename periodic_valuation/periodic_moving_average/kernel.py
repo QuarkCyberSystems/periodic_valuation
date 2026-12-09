@@ -15,6 +15,8 @@ decomposition, or the rules ruled after it was written, so where the two
 differ this file governs.
 """
 
+import copy
+
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate, now_datetime
@@ -355,8 +357,8 @@ def ensure_physical_warehouse(scope):
 	physical warehouse, so their value-only SLE mirror had nowhere to land.
 	When the item's whole stock-ledger history sits in ONE warehouse - the
 	normal single-store case - resolve it; otherwise leave the scope as-is
-	(the mirror is skipped and align_stock_ledger_value reports the drift for
-	a per-warehouse decision)."""
+	and write through write_scope_value_sle, which shares the value over the
+	warehouses."""
 	if scope.physical_warehouse:
 		return scope
 	whs = frappe.get_all("Stock Ledger Entry",
@@ -416,6 +418,72 @@ def write_value_sle(scope, ipb, *, source, posting_date, value_delta, qty_delta=
 	sle.insert()
 	sle.submit()
 	return sle.name
+
+
+def write_scope_value_sle(scope, ipb, *, source, posting_date, value_delta, stock_uom=None, shares_as_of=None):
+	"""write_value_sle for a value event of a whole valuation scope - a
+	standard-cost revaluation or a settlement leg. A company-scope item whose
+	stock sits in several warehouses has no one warehouse to carry the row, so
+	the value is shared over the warehouses by the quantity each holds at the
+	end of the posting date's month (or `shares_as_of`): each warehouse's value
+	moves by its own units times the change, as its stock is valued - a
+	revaluation dated on day 1 covers the month's receipts too. The totals
+	are exact; the split is how core's per-warehouse reports show the item.
+	Before, the row was skipped and the stock ledger fell
+	behind the valuation ledger for good (client ticket TSK-2026-01150,
+	09/12/2026: MH S74 held stock in two warehouses; its cost changes never
+	reached the stock ledger and September could not close). Returns the
+	rows written."""
+	scope = ensure_physical_warehouse(scope)
+	if scope.physical_warehouse or scope.include_warehouse:
+		name = write_value_sle(scope, ipb, source=source, posting_date=posting_date,
+			value_delta=value_delta, stock_uom=stock_uom)
+		return [name] if name else []
+	written = []
+	as_of = shares_as_of or frappe.utils.get_last_day(posting_date)
+	for warehouse, share in warehouse_value_shares(scope.company, scope.item_code, as_of, value_delta):
+		part = copy.copy(scope)
+		part.physical_warehouse = warehouse
+		name = write_value_sle(part, ipb, source=source, posting_date=posting_date,
+			value_delta=share, stock_uom=stock_uom)
+		if name:
+			written.append(name)
+	return written
+
+
+def warehouse_value_shares(company, item_code, day, amount):
+	"""[(warehouse, share)] of `amount` by the quantity each warehouse holds
+	of the item at the end of `day`; the rounding remainder goes to the
+	warehouse holding the most. When the quantities net to zero (everything
+	received was issued) there is no proportion: the whole amount goes to the
+	warehouse of the latest movement, so a revaluation's paired in and out
+	legs land together and net there."""
+	amount = r2(amount)
+	if not amount:
+		return []
+	held = {
+		r.warehouse: flt(r.qty, 6)
+		for r in frappe.db.sql("""SELECT warehouse, SUM(actual_qty) AS qty FROM `tabStock Ledger Entry`
+			WHERE company = %s AND item_code = %s AND is_cancelled = 0 AND posting_date <= %s
+			GROUP BY warehouse""", (company, item_code, getdate(day)), as_dict=True)
+		if flt(r.qty, 6)
+	}
+	total = flt(sum(held.values()), 6)
+	if held and abs(total) > 1e-6:
+		largest = max(held, key=lambda w: (abs(held[w]), w))
+		shares, rest = [], amount
+		for warehouse in sorted(held):
+			if warehouse != largest:
+				share = r2(amount * held[warehouse] / total)
+				shares.append((warehouse, share))
+				rest = r2(rest - share)
+		shares.append((largest, rest))
+		return [(w, x) for w, x in shares if x]
+	latest = frappe.db.sql("""SELECT warehouse FROM `tabStock Ledger Entry`
+		WHERE company = %s AND item_code = %s AND is_cancelled = 0
+		ORDER BY posting_date <= %s DESC, posting_date DESC, posting_time DESC, creation DESC
+		LIMIT 1""", (company, item_code, getdate(day)))
+	return [(latest[0][0], amount)] if latest else []
 
 
 def _sync_bin_to_ledger(scope, qty_delta):

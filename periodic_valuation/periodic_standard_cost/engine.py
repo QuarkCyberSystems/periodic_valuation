@@ -1201,9 +1201,8 @@ class StdEngine:
 			return
 		from periodic_valuation.periodic_moving_average.kernel import (
 			ScopeState,
-			ensure_physical_warehouse,
 			recompute_closing,
-			write_value_sle,
+			write_scope_value_sle,
 		)
 		from periodic_valuation.shared.periods import get_period
 
@@ -1235,9 +1234,13 @@ class StdEngine:
 			# back on day 1, so without these rows every core stock report is
 			# off by es_var between the two dates (and for good under
 			# FULL_SETTLE, which posts no reverse leg).
-			write_value_sle(ensure_physical_warehouse(scope), ipb,
+			# (a company-scope item held in several warehouses shares both
+			# legs by the settled month's closing quantities, so they net
+			# warehouse by warehouse)
+			write_scope_value_sle(scope, ipb,
 				source=("Inventory Period Settlement", sett.name, None),
-				posting_date=leg_dates[(py, pm)], value_delta=r2(amount))
+				posting_date=leg_dates[(py, pm)], value_delta=r2(amount),
+				shares_as_of=leg_dates[(year, month)])
 
 	def _stamp_ipb_settlement(self, sett, year, month, sc):
 		"""Reporting snapshot on the scope's Inventory Period Balance row."""

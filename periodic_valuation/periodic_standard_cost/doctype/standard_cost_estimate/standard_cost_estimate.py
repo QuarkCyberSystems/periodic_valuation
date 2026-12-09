@@ -106,7 +106,10 @@ class StandardCostEstimate(Document):
 			)
 		scv = frappe.get_doc({
 			"doctype": "Item Standard Cost Version", "company": self.company,
-			"item_code": self.item_code, "valid_from_year": self.valid_from_year,
+			# an item valued per warehouse takes its cost per warehouse
+			# (TSK-2026-01150); the version refuses a blank one for it
+			"item_code": self.item_code, "warehouse": self.get("warehouse"),
+			"valid_from_year": self.valid_from_year,
 			"valid_from_month": self.valid_from_month, "standard_cost": self.standard_cost,
 			"source_type": "SCE", "remarks": _("Released from {0}").format(self.name),
 		})
