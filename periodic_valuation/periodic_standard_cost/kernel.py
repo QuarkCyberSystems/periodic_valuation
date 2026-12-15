@@ -422,7 +422,12 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# is held to the same negative-stock block as an issue (DR-10)
 	out_qty = sum(flt(r.qty_adj) for r in orig_rows)
 	if out_qty > 0:
-		_block_negative_stock(engine, out_qty, on=cd)
+		if primaries and primaries[0].std_trans == "TR":
+			# a company-scope transfer does not change the scope's quantity:
+			# its cancellation takes stock out of the target WAREHOUSE
+			_block_negative_warehouse(engine, sle.get("warehouse"), out_qty, cd)
+		else:
+			_block_negative_stock(engine, out_qty, on=cd)
 
 	# 1. exact reversal. The movement posts on the cancellation's own date
 	# (STD-014; Apr-22 decision 8) at the ORIGINAL standard cost. The rows
@@ -864,9 +869,43 @@ def _block_negative_stock(engine, qty_out, on=None):
 	TSK-2026-01151, 24/11/2026: MH S51 returned 100 to the supplier with 50
 	on hand and went to -50; settlement splits by closing / input quantity,
 	which a negative closing makes meaningless)."""
-	block_setting = get_std_setting(engine.company, "block_negative_stock_std")
-	if flt(1 if block_setting is None else block_setting):
+	if _negative_stock_blocked(engine.company):
 		_assert_stock_available(engine, qty_out, on=on)
+
+
+def _negative_stock_blocked(company):
+	block_setting = get_std_setting(company, "block_negative_stock_std")
+	return bool(flt(1 if block_setting is None else block_setting))
+
+
+def _block_negative_warehouse(engine, warehouse, qty_out, on):
+	"""Cancelling a company-scope transfer gives the moved quantity back out
+	of the target warehouse. With Block Negative Stock on, it is refused when
+	that would leave the warehouse below zero at the end of the month it is
+	dated in or of any later month holding movements (Vivek, 15/12/2026).
+
+	The scope's own closing cannot answer this: the transfer never changed
+	it. Asked with it, the two legs were reversed in warehouse-name order and
+	the same cancellation was refused in one direction and posted in the
+	other, leaving the target at -6. Only the cancellation is held to the
+	warehouse; a company-scope issue or transfer is still held to the scope."""
+	if not _negative_stock_blocked(engine.company):
+		return
+	moved = {(int(r.y), int(r.m)): flt(r.qty) for r in frappe.db.sql("""SELECT YEAR(posting_date) AS y,
+			MONTH(posting_date) AS m, SUM(actual_qty) AS qty FROM `tabStock Ledger Entry`
+		WHERE company = %s AND item_code = %s AND warehouse = %s AND is_cancelled = 0
+		GROUP BY YEAR(posting_date), MONTH(posting_date)""", (engine.company, engine.item_code, warehouse), as_dict=True)}
+	dated = (getdate(on).year, getdate(on).month)
+	for y, m in [dated] + sorted(p for p in moved if p > dated):
+		held = flt(sum(q for p, q in moved.items() if p <= (y, m)), 6)
+		if flt(held - qty_out, 6) < 0:
+			frappe.throw(
+				_("{0} holds {1} of {2} at the end of {3}-{4:02d}, less than the {5} this transfer moved in, so "
+					"cancelling it would leave the warehouse below zero: negative stock is blocked for Periodic "
+					"Standard Cost items. Bring the stock back to that warehouse first.").format(
+					warehouse, frappe.bold(held), engine.item_code, y, m, frappe.bold(flt(qty_out))),
+				title=_("Negative Stock Blocked"),
+			)
 
 
 def _assert_stock_available(engine, qty_needed, on=None):

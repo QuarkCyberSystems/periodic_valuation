@@ -29,6 +29,14 @@ standard-cost block can refuse.
   10 cancelling a transfer takes its quantity out of the target: dated in the
      previous month, in which the target closes at 0, it is refused, naming
      that month, though the target holds 30 in the open month
+  11 an item valued at company level: 10 transferred, 6 of them issued from
+     the target, then the transfer cancelled - refused whichever of the two
+     warehouses is the target (it depended on their names), naming the
+     target; with the 6 back in the target it posts and both warehouses are
+     where they were; with the block off it posts
+  12 ...and by month: the target empty at the end of the previous month and
+     holding 30 in the open month - the cancellation dated in the previous
+     month is refused, dated in the open month it posts
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -285,5 +293,53 @@ def _run():
 		msg = _refusal(lambda: cancel("Stock Entry", moved.name))
 		check("10: cancelling a transfer of 20, dated in the previous month (target closing 0), is refused, naming it",
 			BLOCKED in msg and month in msg, msg)
+
+		# ---- 11, 12: the Cancellation of a company-scope transfer ---------------------------
+		def move(item, qty, source, target, day):
+			se = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer",
+				"company": pack.COMPANY, "posting_date": day, "set_posting_time": 1,
+				"items": [{"item_code": item, "qty": qty, "s_warehouse": source, "t_warehouse": target}]})
+			se.insert(ignore_permissions=True)
+			se.submit()
+			return se
+
+		def cancel_on(name, day):
+			doc = frappe.get_doc("Stock Entry", make_cancellation("Stock Entry", name))
+			doc.posting_date, doc.set_posting_time = day, 1
+			doc.save(ignore_permissions=True)
+			doc.submit()
+
+		def held(item, warehouse):
+			return flt(frappe.db.get_value("Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty"))
+
+		for n, (source, target) in enumerate(((wh, wh2), (wh2, wh)), 1):
+			cs = pack.std_item(f"_STD-BLOCK-NEG-SCOPE-{n}")
+			pack.scv_release(cs, cur.year, cur.month, 10)
+			pack.make_pr(cs, source, 10, 10)
+			se = move(cs, 10, source, target, nowdate())
+			dn = pack.make_dn(cs, target, 6)
+			msg = _refusal(lambda: cancel_on(se.name, nowdate()))
+			check(f"11: {source} to {target}: cancelling a transfer of 10 with 4 left in the target is refused, naming it",
+				BLOCKED in msg and target in msg, msg or (held(cs, source), held(cs, target)))
+			frappe.db.set_value("Periodic Standard Cost Settings", settings, "block_negative_stock_std", 0)
+			msg = _refusal(lambda: cancel_on(se.name, nowdate()))
+			check(f"11: {source} to {target}: with the block off it is not refused", not msg, msg)
+			frappe.db.set_value("Periodic Standard Cost Settings", settings, "block_negative_stock_std", 1)
+			_sales_return(dn, 6)
+			cancel_on(se.name, nowdate())
+			check(f"11: {source} to {target}: with the 6 back it posts, 10 in the source and 0 in the target",
+				(held(cs, source), held(cs, target)) == (10, 0), (held(cs, source), held(cs, target)))
+
+		cm = pack.std_item("_STD-BLOCK-NEG-SCOPE-M")
+		pack.scv_release(cm, prev.year, prev.month, 10)
+		pack.make_pr(cm, wh, 50, 10, posting_date=on_prev)
+		se = move(cm, 20, wh, wh2, str(add_days(prev, 5)))
+		pack.make_dn(cm, wh2, 20, posting_date=str(add_days(prev, 6)))
+		pack.make_pr(cm, wh2, 30, 10)
+		msg = _refusal(lambda: cancel_on(se.name, on_cancel))
+		check("12: dated in the previous month, when the target held 0, the cancellation is refused, naming the month",
+			BLOCKED in msg and month in msg and wh2 in msg, msg)
+		msg = _refusal(lambda: cancel_on(se.name, nowdate()))
+		check("12: dated in the open month, when the target holds 30, it posts", not msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")
