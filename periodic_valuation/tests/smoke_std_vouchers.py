@@ -216,15 +216,16 @@ def run_reversals(company, wh):
 	eng = StdEngine(company, item2)
 	src = ("Item Standard Cost Version", scv.name)
 	# May: input 100 with var 80 (ac 10.8), issues 60 -> end 40; settle 32/48
-	eng.post(trans="Rec", qty=100, sc=10, ac=10.8, posting_date="2026-05-03", source=src)
-	iss = eng.post(trans="Iss", qty=10, sc=10, posting_date="2026-05-10", source=src)
-	eng.post(trans="Iss", qty=50, sc=10, posting_date="2026-05-15", source=src)
-	sett = eng.close_period(year=2026, month=5, sc=10, source=src, entry_date="2026-06-01")
+	year = today.year   # this year's: the Year End Close below closes the year before
+	eng.post(trans="Rec", qty=100, sc=10, ac=10.8, posting_date=f"{year}-05-03", source=src)
+	iss = eng.post(trans="Iss", qty=10, sc=10, posting_date=f"{year}-05-10", source=src)
+	eng.post(trans="Iss", qty=50, sc=10, posting_date=f"{year}-05-15", source=src)
+	sett = eng.close_period(year=year, month=5, sc=10, source=src, entry_date=f"{year}-06-01")
 	check("worked-example settle 32/48",
 		flt(sett.es_var, 2) == 32.00 and flt(sett.out_var, 2) == 48.00,
 		f"{sett.es_var}/{sett.out_var}")
 
-	eng.reverse_event(iss.name, source=src, posting_date="2026-06-05")
+	eng.reverse_event(iss.name, source=src, posting_date=f"{year}-06-05")
 	delta = frappe.get_all("Inventory Valuation Event",
 		filters={"item_code": item2, "std_trans": "Sett - Delta"}, fields=["name", "total_sc"])
 	check("post-close delta event +8", delta and flt(delta[0].total_sc, 2) == 8.00, str(delta))
@@ -239,7 +240,7 @@ def run_reversals(company, wh):
 		str(dgl))
 	# variance of the reversed issue is zero, so the current pool is untouched
 	check("current pool untouched by issue reversal",
-		flt(eng.own_ppv(2026, 6), 2) == 0, str(eng.own_ppv(2026, 6)))
+		flt(eng.own_ppv(year, 6), 2) == 0, str(eng.own_ppv(year, 6)))
 
 
 def run_sce_isvc(company):
@@ -446,16 +447,17 @@ def run_year_end(company, wh):
 		flt(sett.es_var, 2) == 320 and flt(sett.out_var, 2) == 80,
 		f"{sett.es_var}/{sett.out_var}")
 
-	# ---- FY gate + Year End Close
+	# ---- FY gate + Year End Close (the year before today's)
+	last_year = today.year - 1
 	item2 = "_STDV-YE2"
 	_make_std_item(item2, company)
 	scv2 = frappe.get_doc({"doctype": "Item Standard Cost Version", "company": company,
-		"item_code": item2, "valid_from_year": 2025, "valid_from_month": 12,
+		"item_code": item2, "valid_from_year": last_year, "valid_from_month": 12,
 		"standard_cost": 12, "source_type": "MANUAL_OVERRIDE"})
 	scv2.insert(ignore_permissions=True)
 	release_or_pend(scv2)
 	e2 = StdEngine(company, item2, wh)
-	e2.post(trans="Rec", posting_date="2025-12-10", qty=100, sc=12, ac=15,
+	e2.post(trans="Rec", posting_date=f"{last_year}-12-10", qty=100, sc=12, ac=15,
 		source=("Stock Reconciliation", sr.name))
 
 	try:
@@ -473,24 +475,24 @@ def run_year_end(company, wh):
 		check("YEC refuses unfinished fiscal year", True)
 
 	yec = frappe.get_doc({"doctype": "STD Year End Close", "company": company,
-		"fiscal_year": 2025})
+		"fiscal_year": last_year})
 	yec.insert(ignore_permissions=True)
 	yec.submit()
-	check("YEC completes: Dec 2025 force-settled + verified",
+	check("YEC completes: last December force-settled + verified",
 		yec.status == "Completed" and yec.scopes_settled >= 1
 		and yec.scopes_verified == yec.scopes_total,
 		f"{yec.status} {yec.scopes_settled}/{yec.scopes_total}")
 
 	dec = frappe.get_all("Inventory Period Settlement",
-		filters={"item_code": item2, "period_year": 2025, "period_month": 12, "cancelled": 0},
+		filters={"item_code": item2, "period_year": last_year, "period_month": 12, "cancelled": 0},
 		fields=["es_var", "out_var", "variance"])
-	check("Dec 2025 settle: all-ES 300 (end >= base)",
+	check("last December settles: all-ES 300 (end >= base)",
 		dec and flt(dec[0].es_var, 2) == 300 and flt(dec[0].out_var, 2) == 0, str(dec))
 	srv = frappe.get_all("Inventory Valuation Event",
 		filters={"item_code": item2, "std_trans": "Sett - Rev"},
 		fields=["posting_date", "total_sc"])
 	check("cross-FY Sett-Rev lands Jan 1 (inventory-share -300)",
-		srv and str(srv[0].posting_date) == "2026-01-01" and flt(srv[0].total_sc, 2) == -300,
+		srv and str(srv[0].posting_date) == f"{today.year}-01-01" and flt(srv[0].total_sc, 2) == -300,
 		str(srv))
 
 	# MTD carry is adjacent-month (workbook v2.05): the Dec carry sits in
