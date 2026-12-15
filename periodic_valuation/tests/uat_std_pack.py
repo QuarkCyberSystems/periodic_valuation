@@ -129,6 +129,16 @@ def make_period(year, month, status):
 	return doc.name
 
 
+def freeze_open_periods():
+	"""Freeze every open month of the company inside the calling suite's
+	savepoint, before it opens its own: a suite that committed its periods
+	(this pack's run) leaves a later month OPEN, and the OPEN month is what
+	the kernel reads as the current period."""
+	for name in frappe.get_all("Inventory Period", filters={"company": COMPANY,
+			"status": ("in", ("OPEN", "PREV_OPEN_UNSETTLED"))}, pluck="name"):
+		frappe.db.set_value("Inventory Period", name, "status", "SETTLED_FROZEN", update_modified=False)
+
+
 def receipt_label(day, company=None):
 	"""The label a receipt dated `day` must post with in the period machine's
 	present state (DR-09, DR-64): plain Rec in the OPEN month; in a previous
@@ -293,6 +303,23 @@ def ipb(item, year, month):
 		fields=["closing_qty", "closing_value", "closing_reference_value",
 			"settlement_inventory_total", "settlement_consumption_total"])
 	return rows[0] if rows else None
+
+
+def stock_position(item):
+	"""(quantity, stock-ledger value, stock GL, standard in force) of an item
+	now, over the company: whatever was posted, a standard-cost item's value
+	in both ledgers is its quantity at the standard in force."""
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine, get_active_standard_cost
+	from periodic_valuation.shared.periods import current_period_day
+
+	qty, value = frappe.db.sql("""SELECT COALESCE(SUM(actual_qty), 0), COALESCE(SUM(stock_value_difference), 0)
+		FROM `tabStock Ledger Entry` WHERE company = %s AND item_code = %s AND is_cancelled = 0""", (COMPANY, item))[0]
+	gl = frappe.db.sql("""SELECT COALESCE(SUM(g.debit - g.credit), 0) FROM `tabGL Entry` g
+		JOIN `tabInventory Valuation Event` e ON e.name = g.valuation_event_id
+		WHERE e.company = %s AND e.item_code = %s AND g.account = %s AND g.is_cancelled = 0""",
+		(COMPANY, item, StdEngine(COMPANY, item).accounts().stock))[0][0]
+	sc = get_active_standard_cost(COMPANY, item, None, current_period_day(COMPANY)).standard_cost
+	return flt(qty), flt(value, 2), flt(gl, 2), flt(sc)
 
 
 def sett(item, year, month):
