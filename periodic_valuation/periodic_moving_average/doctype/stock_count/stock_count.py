@@ -111,6 +111,12 @@ class StockCount(Document):
 		engine = StdEngine(self.company, row.item_code, row.warehouse)
 		scv = get_active_standard_cost(self.company, row.item_code, row.warehouse, self.posting_date)
 		qty = abs(flt(row.quantity_difference))
+		if flt(row.quantity_difference) < 0:
+			# a count that lowers the quantity is an outflow like any other (DR-10, D-121): it may not take the
+			# month it is dated in, or a later one, below zero
+			from periodic_valuation.periodic_standard_cost.kernel import _block_negative_stock
+
+			_block_negative_stock(engine, qty, on=self.posting_date)
 		engine.post(
 			trans="SC+" if flt(row.quantity_difference) > 0 else "SC-",
 			posting_date=self.posting_date, qty=qty, sc=flt(scv.standard_cost),

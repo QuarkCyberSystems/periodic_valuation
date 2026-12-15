@@ -117,14 +117,14 @@ def _post_entry(controller, sle, is_return):
 		value = r2(qty * sc)
 		companion = (trans, qty)
 	elif qty < 0 and not is_return:
-		_block_negative_stock(engine, -qty)
+		_block_negative_stock(engine, -qty, on=posting_date)
 		trans = "Issue (BY)" if (cross_month and cross_fy) else ("Issue (BD)" if cross_month else "Iss")
 		engine.post(trans=trans, posting_date=posting_date, qty=-qty, sc=sc,
 			source=source, cost_version=scv.name, offset_account=_asset_issue_account(controller, sle))
 		value = r2(qty * sc)
 		companion = (trans, -qty)
 	elif is_return and qty < 0:
-		_block_negative_stock(engine, -qty)
+		_block_negative_stock(engine, -qty, on=posting_date)
 		# purchase return (PR intent): stock leg at SC; AC = the returned row's
 		# actual rate (sle.incoming_rate is 0 for outgoing returns), so the
 		# PPV pool gives back the original variance (workbook PR row)
@@ -223,7 +223,7 @@ def _post_transfer_std(controller, out_sle, in_sle):
 		return
 
 	clearing = _transfer_clearing_account(company)
-	_block_negative_stock(eng_out, qty)
+	_block_negative_stock(eng_out, qty, on=posting_date)
 	scv_in = _transfer_standard(eng_in, in_wh, posting_date)
 	sc_in = flt(scv_in.standard_cost)
 	legs = (
@@ -422,7 +422,7 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# is held to the same negative-stock block as an issue (DR-10)
 	out_qty = sum(flt(r.qty_adj) for r in orig_rows)
 	if out_qty > 0:
-		_block_negative_stock(engine, out_qty)
+		_block_negative_stock(engine, out_qty, on=cd)
 
 	# 1. exact reversal. The movement posts on the cancellation's own date
 	# (STD-014; Apr-22 decision 8) at the ORIGINAL standard cost. The rows
@@ -824,7 +824,7 @@ def book_revaluation(engine, day, amount, source, standard_cost=None, stock_uom=
 		posting_date=day, value_delta=amount, stock_uom=stock_uom)
 
 
-def _block_negative_stock(engine, qty_out):
+def _block_negative_stock(engine, qty_out, on=None):
 	"""DR-10 / STD design premise #7: a standard-cost posting may not take the
 	scope's quantity below zero while Block Negative Stock is on - every
 	posting that takes quantity out, not issues only (client ticket
@@ -833,18 +833,33 @@ def _block_negative_stock(engine, qty_out):
 	which a negative closing makes meaningless)."""
 	block_setting = get_std_setting(engine.company, "block_negative_stock_std")
 	if flt(1 if block_setting is None else block_setting):
-		_assert_stock_available(engine, qty_out)
+		_assert_stock_available(engine, qty_out, on=on)
 
 
-def _assert_stock_available(engine, qty_needed):
-	from periodic_valuation.periodic_standard_cost.engine import flt as _flt
-
+def _assert_stock_available(engine, qty_needed, on=None):
+	"""DR-10: the outflow is blocked if it would take any month's closing
+	quantity below zero - the month it is dated in and every later month
+	that already holds movements, since it lowers each of their closings
+	(a backdated return or issue can empty an earlier month even while the
+	latest month has stock: design-conformance R054). Without a date, the
+	latest month's closing, as before."""
 	periods = engine._periods_present()
-	on_hand = 0.0
-	if periods:
-		y, m = periods[-1]
-		on_hand = engine.end_qty_mtd(y, m)
-	if on_hand - qty_needed < 0:
+	if on is None:
+		months = periods[-1:]
+	else:
+		dated = (getdate(on).year, getdate(on).month)
+		months = [dated] + [p for p in periods if p > dated]
+	for y, m in months:
+		if engine.end_qty_mtd(y, m) - qty_needed < 0:
+			frappe.throw(
+				_("Insufficient stock for {0} in {1}-{2:02d}: negative stock is blocked for Periodic Standard Cost "
+					"items, and this posting would take that month's closing quantity below zero. Date it in a month "
+					"whose stock covers it, or post the missing receipt first.").format(
+					engine.item_code, y, m
+				),
+				title=_("Negative Stock Blocked"),
+			)
+	if not months and qty_needed > 0:
 		frappe.throw(
 			_("Insufficient stock for {0}: negative stock is blocked for Periodic Standard Cost items.").format(
 				engine.item_code
