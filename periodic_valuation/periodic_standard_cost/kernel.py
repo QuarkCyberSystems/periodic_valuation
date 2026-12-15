@@ -66,6 +66,10 @@ def post_via_std_kernel(controller, sl_entries):
 			_post_opening_std(controller, sle)
 		return
 
+	# the sort is stable and must stay so: within a warehouse it keeps core's
+	# order, which for a transfer's Cancellation is stock coming back (its
+	# source rows) before stock going out, so _block_negative_warehouse meets
+	# the document's net effect on the warehouse
 	entries = sorted(
 		sl_entries,
 		key=lambda s: (s.get("item_code"), s.get("warehouse") or "", str(s.get("posting_date"))),

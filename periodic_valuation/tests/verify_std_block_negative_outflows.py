@@ -36,7 +36,14 @@ standard-cost block can refuse.
      where they were; with the block off it posts
   12 ...and by month: the target empty at the end of the previous month and
      holding 30 in the open month - the cancellation dated in the previous
-     month is refused, dated in the open month it posts
+     month is refused, dated in the open month it posts; and the other way
+     round, enough at the end of the previous month but 5 left in the open
+     month: dated in the previous month it is refused, naming the open month
+  13 one document that moves an item to the target and part of it back: its
+     cancellation is judged on what it takes out of the target in all, posts,
+     and both warehouses are where they were
+  14 a count correcting two warehouses of an item valued at company level, one
+     down from 10 to 2 and one up from -6 to 0, posts whichever row is first
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -341,5 +348,51 @@ def _run():
 			BLOCKED in msg and month in msg and wh2 in msg, msg)
 		msg = _refusal(lambda: cancel_on(se.name, nowdate()))
 		check("12: dated in the open month, when the target holds 30, it posts", not msg, msg)
+		cl = pack.std_item("_STD-BLOCK-NEG-SCOPE-L")
+		pack.scv_release(cl, prev.year, prev.month, 10)
+		pack.make_pr(cl, wh, 50, 10, posting_date=on_prev)
+		se = move(cl, 20, wh, wh2, str(add_days(prev, 5)))
+		pack.make_dn(cl, wh2, 15)
+		msg = _refusal(lambda: cancel_on(se.name, on_cancel))
+		check("12: dated in the previous month, when the target held 20 but holds 5 now, it is refused, naming the open month",
+			BLOCKED in msg and open_month in msg and wh2 in msg, msg)
+
+		# ---- 13 -------------------------------------------------------------------------------
+		for n, (source, target) in enumerate(((wh, wh2), (wh2, wh)), 1):
+			sw = pack.std_item(f"_STD-BLOCK-NEG-SWAP-{n}")
+			pack.scv_release(sw, cur.year, cur.month, 10)
+			pack.make_pr(sw, source, 10, 10)
+			se = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer",
+				"company": pack.COMPANY, "posting_date": nowdate(), "set_posting_time": 1,
+				"items": [{"item_code": sw, "qty": 10, "s_warehouse": source, "t_warehouse": target},
+					{"item_code": sw, "qty": 4, "s_warehouse": target, "t_warehouse": source}]})
+			se.insert(ignore_permissions=True)
+			se.submit()
+			before = (held(sw, source), held(sw, target))
+			msg = _refusal(lambda: cancel_on(se.name, nowdate()))
+			if not msg:
+				cancel_on(se.name, nowdate())
+			check(f"13: {source} to {target}: 10 over and 4 back, cancelled: it posts, 10 in the source and 0 in the target",
+				before == (4, 6) and not msg and (held(sw, source), held(sw, target)) == (10, 0),
+				(before, msg, held(sw, source), held(sw, target)))
+
+		# ---- 14 -------------------------------------------------------------------------------
+		for n, down_first in enumerate((True, False), 1):
+			cw = pack.std_item(f"_STD-BLOCK-NEG-COUNT-WH-{n}")
+			pack.scv_release(cw, cur.year, cur.month, 10)
+			pack.make_pr(cw, wh, 10, 10)
+			pack.make_dn(cw, wh2, 6)       # the company total covers it: the warehouse goes to -6
+			rows = [{"item_code": cw, "warehouse": wh, "counted_qty": 2}, {"item_code": cw, "warehouse": wh2, "counted_qty": 0}]
+			count = frappe.get_doc({"doctype": "Stock Count", "company": pack.COMPANY, "posting_date": nowdate(),
+				"items": rows if down_first else rows[::-1]})
+			before = (held(cw, wh), held(cw, wh2))
+
+			def post_count():
+				count.insert(ignore_permissions=True)
+				count.submit()
+
+			msg = _refusal(post_count)
+			check(f"14: a count of 10 to 2 and -6 to 0 posts, the {'lowering' if down_first else 'raising'} row first",
+				before == (10, -6) and not msg, (before, msg))
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")
