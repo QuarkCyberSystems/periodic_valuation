@@ -662,24 +662,25 @@ def assert_current_month_settlements(a, cy, cm, run2):
 
 
 def migration_and_governance(wh, wh2, a, cy, cm):
-	# TC29 transfer refused
+	# TC29 (plan T1, same standard across warehouses): a pure inventory move, no
+	# variance. Transfers were refused in v1; built for client ticket
+	# TSK-2026-01165 point 4 (01/12/2026)
 	scv_release("UAT-STD-TC29", cy, cm, 10)
 	pr = make_pr("UAT-STD-TC29", wh, 20, 10)
-	msg = ""
-	try:
-		se = frappe.get_doc({"doctype": "Stock Entry", "company": COMPANY,
-			"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
-			"items": [{"item_code": "UAT-STD-TC29", "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
-				"transfer_qty": 5, "uom": frappe.db.get_value("Item", "UAT-STD-TC29", "stock_uom"),
-				"conversion_factor": 1}]})
-		se.insert(ignore_permissions=True)
-		se.submit()
-		check(29, "warehouse transfer refused for STD items", False, "submitted")
-	except frappe.ValidationError as e:
-		msg = frappe.utils.strip_html(str(e))
-		check(29, "warehouse transfer refused for STD items", "not supported" in msg.lower(), msg[:120])
-	idx(29, "Material Transfer attempt (refused by design in v1)", [("Purchase Receipt", pr.name)],
-		"clear refusal message", msg[:100])
+	se = frappe.get_doc({"doctype": "Stock Entry", "company": COMPANY,
+		"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
+		"items": [{"item_code": "UAT-STD-TC29", "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
+			"transfer_qty": 5, "uom": frappe.db.get_value("Item", "UAT-STD-TC29", "stock_uom"),
+			"conversion_factor": 1}]})
+	se.insert(ignore_permissions=True)
+	se.submit()
+	ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": se.name},
+		fields=["std_trans", "qty_adj", "in_flag", "out_flag", "ppv_without_sett", "rev_flag"])
+	check(29, "a transfer between warehouses of one standard is a pure inventory move, no variance",
+		sorted((e.std_trans, flt(e.qty_adj)) for e in ev) == [("TR", -5), ("TR", 5)]
+		and not any(e.in_flag or e.out_flag or e.ppv_without_sett or e.rev_flag for e in ev), str(ev))
+	idx(29, "Material Transfer of 5 between two warehouses", [("Purchase Receipt", pr.name), ("Stock Entry", se.name)],
+		"TR -5 / +5, no variance event", ", ".join(f"{e.std_trans} {flt(e.qty_adj):+g}" for e in ev))
 
 	# TC31 opening via Stock Reconciliation -> Beg
 	scv_release("UAT-STD-TC31", cy, cm, 12)
