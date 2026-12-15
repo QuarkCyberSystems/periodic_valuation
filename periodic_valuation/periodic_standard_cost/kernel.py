@@ -479,13 +479,14 @@ def _post_cancellation_std(controller, engine, sle, period):
 
 	if primaries and primaries[0].std_trans in PREVIOUS_RETURN_FAMILY:
 		uncount_reversed_later(engine, primaries[0], primaries[0].qty_adj)
+	given_back = bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company))
 	if qty and primaries and primaries[0].std_trans != "TR":
 		_revalue_returned_quantity(engine, controller, sle, source, primaries[0], qty, cd, mirror_period,
-			other_mirrors)
-	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company))
+			other_mirrors, given_back)
 
 
-def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, mirror_period, other_mirrors):
+def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, mirror_period, other_mirrors,
+		given_back=0.0):
 	"""Client ticket STD-017 (12/10/2026; DR-66): after the exact reversal at
 	the original standard cost, the quantity a cancellation moves ends at the
 	standard costs in force now, as a fresh posting would.
@@ -503,7 +504,12 @@ def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, m
 	   Backdate Transaction, DR-64), the current period's standard is reached
 	   by a bridge dated by the Revaluation Posting Date option (DR-59).
 	Steps 2 and 3 net off what the reversed companions of a backdated
-	original already gave back in the same month."""
+	original already gave back in the same month, and what
+	bridge_cancelled_before_switch gave back (`given_back`, in the current
+	period): for a cost that switched at its release (before 06/10/2026) the
+	revaluation was otherwise given back twice. That cost changed inside its
+	month, so the standard to end at is the one in force on the current
+	period's day, not on the cancellation's date or on day 1."""
 	from periodic_valuation.periodic_standard_cost.engine import backdate_entry_date, get_active_standard_cost
 
 	company, item, wh = engine.company, engine.item_code, engine.physical_warehouse
@@ -536,16 +542,20 @@ def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, m
 	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
 	post("REV out Reverse" if issue_family else "Rev Reverse", cd, qty * (sc_orig_now - sc_orig), sc_orig_now, sc_orig,
 		moved_to=moved_to)
-	post("Rev Reverse", cd, qty * (sc_cd - sc_orig_now) - returned_in(mirror_period), sc_cd, sc_orig_now)
+	backdated, today = is_backdate_period(mirror_period), current_period_day(company)
+	if given_back and not backdated:
+		sc_cd = flt(get_active_standard_cost(company, item, wh, today).standard_cost)
+	post("Rev Reverse", cd, qty * (sc_cd - sc_orig_now) - returned_in(mirror_period) - (0 if backdated else given_back),
+		sc_cd, sc_orig_now)
 
-	if is_backdate_period(mirror_period):
-		today = current_period_day(company)
-		on = backdate_entry_date(company, today)
+	if backdated:
+		on = today if given_back else backdate_entry_date(company, today)
 		from periodic_valuation.shared.periods import get_period
 
 		current = get_period(company, on)
 		sc_now = flt(get_active_standard_cost(company, item, wh, on).standard_cost)
-		post("REC (BD) - Rev", on, qty * (sc_now - sc_cd) - (returned_in(current) if current else 0), sc_now, sc_cd)
+		post("REC (BD) - Rev", on, qty * (sc_now - sc_cd) - (returned_in(current) if current else 0) - given_back,
+			sc_now, sc_cd)
 
 
 def _stamp_standard_cost(scope, ipb_name, period):
@@ -762,19 +772,21 @@ def bridge_cancelled_before_switch(engine, originals, source, today):
 	at a release switch since then, that release revalued it - give the
 	revaluation back with the movement (qty x (current - original cost)).
 	A document that carried its own bridge or backdate companion reverses
-	that row instead, so nothing more is posted for it."""
+	that row instead, so nothing more is posted for it. Returns the amount
+	given back."""
 	if any(r.std_trans == "Rev Rel" or r.std_trans.endswith(" - Rev") for r in originals):
-		return
+		return 0.0
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
 	if not current.switch_on_release:
-		return
+		return 0.0
 	moved = [r for r in originals if flt(r.qty_adj) and r.creation < switched_at(current.name)]
 	amount = r2(sum(-flt(r.qty_adj) * (flt(current.standard_cost) - flt(r.standard_cost)) for r in moved))
 	if not amount:
-		return
+		return 0.0
 	engine.post(trans="Rev Rel", posting_date=today, source=source, ref=source[1],
 		sc=current.standard_cost, ac=moved[0].standard_cost, t_sc_override=amount, cost_version=current.name)
 	book_revaluation(engine, today, amount, source)
+	return amount
 
 
 def switched_at(version):
