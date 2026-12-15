@@ -35,6 +35,7 @@ import frappe
 from frappe.utils import add_days, add_months, flt, get_first_day, get_last_day, getdate, nowdate
 
 from periodic_valuation.tests import uat_std_pack as pack
+from periodic_valuation.tests.clock import steady
 
 CHECKS = []
 SCV = "Item Standard Cost Version"
@@ -89,6 +90,7 @@ def _refused(fn):
 		frappe.db.rollback(save_point="pdo_refusal")
 
 
+@steady(same_year=True)
 def run():
 	try:
 		_run()

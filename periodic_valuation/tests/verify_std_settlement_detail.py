@@ -24,6 +24,7 @@ import frappe
 from frappe.utils import add_days, add_months, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests import uat_std_pack as pack
+from periodic_valuation.tests.clock import steady
 
 CHECKS = []
 IVE = "Inventory Valuation Event"
@@ -34,6 +35,7 @@ def check(label, ok, detail=""):
 	print(("PASS " if ok else "FAIL ") + label + (f" - {detail}" if detail and not ok else ""))
 
 
+@steady(same_year=True)
 def run():
 	try:
 		_run()

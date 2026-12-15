@@ -25,6 +25,7 @@ records the supersession. Rolled back unless commit=True.
 
 import frappe
 
+from periodic_valuation.tests.clock import steady
 from periodic_valuation.tests.uat_std_pack import open_month_after, release_or_pend
 from frappe.utils import add_days, flt, get_first_day, getdate, nowdate
 
@@ -1310,6 +1311,7 @@ def section_l(company, wh, today):
 
 
 # ================================================================== main
+@steady(same_year=True)
 def run(commit=False):
 	wh = ensure_masters()
 	company = get_company()

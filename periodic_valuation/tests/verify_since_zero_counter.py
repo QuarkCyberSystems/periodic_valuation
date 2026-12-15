@@ -28,6 +28,7 @@ import traceback
 import frappe
 from frappe.utils import add_days, add_months, flt, get_first_day, nowdate
 
+from periodic_valuation.tests.clock import steady
 from periodic_valuation.tests.smoke_edges import make_dn, make_item, make_pr
 from periodic_valuation.tests.smoke_kernel import COMPANY, ensure_masters
 
@@ -39,6 +40,7 @@ def check(label, ok, detail=""):
 	print(("PASS " if ok else "FAIL ") + label + (f" - {detail}" if detail and not ok else ""))
 
 
+@steady(min_day=13)
 def run():
 	try:
 		_run()

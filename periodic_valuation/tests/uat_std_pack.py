@@ -27,6 +27,8 @@ commit=True; the TC -> document index is printed between INDEX markers.
 import frappe
 from frappe.utils import add_days, flt, get_first_day, getdate, nowdate
 
+from periodic_valuation.tests.clock import steady
+
 COMPANY = "STD UAT Co"
 ABBR = "SUC"
 SUPPLIER = "STD UAT Supplier"
@@ -313,6 +315,7 @@ def fmt(d):
 
 
 # ===================================================================== main
+@steady(same_year=True)
 def run(commit=False):
 	today = getdate(nowdate())
 	prev = add_days(get_first_day(today), -1)
