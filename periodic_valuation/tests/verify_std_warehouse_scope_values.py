@@ -5,7 +5,10 @@ bench --site <site> execute periodic_valuation.tests.verify_std_warehouse_scope_
   A  an item valued per warehouse takes its standard cost per warehouse: a
      version without one is refused (MH S73 / S75 had blank versions that
      priced the warehouses' movements while their release revalued none of
-     the warehouses' stock); a version with one is released
+     the warehouses' stock); a version with one is released. A blank one
+     released before that prices no warehouse (DR-78): a posting is refused,
+     naming the warehouse; a cost released for the warehouse revalues what
+     the blank one had priced, whose receipt can then be cancelled
   B  a Standard Cost Estimate carries the warehouse to the version it
      releases; for a per-warehouse item a blank one is refused; for an item
      valued at company level the warehouse is dropped
@@ -114,6 +117,7 @@ def _refused(fn, needle):
 
 
 def _run():
+	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 	from periodic_valuation.periodic_moving_average.kernel import ScopeState, warehouse_value_shares
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
 	from periodic_valuation.patches.v1_0 import std_value_rows_across_warehouses
@@ -137,6 +141,20 @@ def _run():
 		v = _scv(w, cur, 10, warehouse=wh)
 		check("A: a version for one of its warehouses is released", v.status == "RELEASED" and v.warehouse == wh,
 			(v.status, v.warehouse))
+		# a version without a warehouse from before that refusal, with stock it priced
+		old = _item("_STD-WSV-BLANK", per_warehouse=True)
+		blank_version = _scv(old, cur, 3000, warehouse=wh)
+		priced = pack.make_pr(old, wh, 5, 3000)
+		frappe.db.set_value("Item Standard Cost Version", blank_version.name, "warehouse", None, update_modified=False)
+		check("A: a released version without a warehouse prices no warehouse: a receipt is refused, naming the warehouse",
+			_refused(lambda: pack.make_pr(old, wh, 1, 500), f"{old} in {wh}"))
+		_scv(old, cur, 500, warehouse=wh)
+		check("A: releasing 500 for the warehouse revalues the 5 it had priced at 3,000 to 2,500",
+			_wh_value(old, wh) == 2500, _wh_value(old, wh))
+		undone = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", priced.name))
+		undone.submit()
+		check("A: ...and the receipt it had priced can then be cancelled, leaving nothing", _wh_value(old, wh) == 0,
+			_wh_value(old, wh))
 
 		# ---- B ------------------------------------------------------------------
 		def sce(item, warehouse=None):

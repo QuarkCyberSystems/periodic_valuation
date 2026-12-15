@@ -117,7 +117,10 @@ def get_active_standard_cost(company, item_code, warehouse, posting_date):
 		filters={
 			"company": company,
 			"item_code": item_code,
-			"warehouse": ("in", ((warehouse or "") if include_wh else "", None)),
+			# an item valued per warehouse is priced by that warehouse's own
+			# versions only (DR-78): one without a warehouse, released before
+			# such a release was refused, does not stand in for them
+			"warehouse": warehouse if include_wh and warehouse else ("in", ("", None)),
 			"status": "RELEASED",
 		},
 		fields=["name", "standard_cost", "valid_from_year", "valid_from_month", "released_on",
@@ -128,7 +131,7 @@ def get_active_standard_cost(company, item_code, warehouse, posting_date):
 	if not candidates:
 		frappe.throw(
 			_("No RELEASED Item Standard Cost Version covers {0} for {1}. Release one before posting.").format(
-				posting_date, item_code
+				posting_date, _("{0} in {1}").format(item_code, warehouse) if include_wh and warehouse else item_code
 			),
 			title=_("No Standard Cost"),
 		)
