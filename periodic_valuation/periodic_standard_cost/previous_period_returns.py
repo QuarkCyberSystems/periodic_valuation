@@ -196,7 +196,9 @@ def bridge_backdated_return(engine, sle, qty, sc_posted, source, today, skip_zer
 	from periodic_valuation.periodic_standard_cost.kernel import book_revaluation
 
 	on = backdate_entry_date(engine.company, today)
-	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, on)
+	# the standard in force today, which the stock is carried at: on day 1 a
+	# cost that switched inside the month (before 06/10/2026) was still the old one
+	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
 	amount = r2(flt(qty) * (flt(current.standard_cost) - flt(sc_posted)))
 	if skip_zero and not amount:
 		return

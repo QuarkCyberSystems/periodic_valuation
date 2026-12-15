@@ -19,7 +19,9 @@ revalued once (Rev Rel).
   3  ...also for the receipt entered between the release and the re-stamp: the
      give-back is keyed on when the revaluation was booked (R039)
   4  a late receipt dated before D carries its own bridge; its cancellation
-     reverses the bridge and gives nothing back twice (R013)
+     reverses the bridge and gives nothing back twice (R013), also when dated
+     before D; a backdated one from before D, whose companion bridged nothing,
+     gives its revaluation back whatever its Cancellation's date
   5  settlement: the release's amount is shared over ending stock and the
      consumption since D (R015); a switch on day 1 settles as the whole-month
      split (R017); nothing consumed since D, all to ending stock (R018)
@@ -196,6 +198,7 @@ def _run(today):
 			return name
 
 		_posting(today, wh, item, early, prev)
+		_cancelled_before_the_switch(today, wh, item, early, prev)
 		later = _before_settlement(today, wh, item, day1, early, prev, last)
 		_form_and_migration(today, wh, item, early, prev, last, nxt)
 
@@ -256,6 +259,30 @@ def _posting(today, wh, item, early, prev):
 	cx = _cancel("Purchase Receipt", late.name)
 	check("4: its cancellation reverses the receipt and the bridge, nothing more: stock value 0",
 		_value(b) == 0 and flt(sum(a for _t, a in _amounts(cx.name)), 2) == -84, (_value(b), _amounts(cx.name)))
+
+
+def _cancelled_before_the_switch(today, wh, item, early, prev):
+	"""4: documents that carry a bridge or a companion of their own, cancelled on a date before D."""
+	settings = {"company": pack.COMPANY}
+	for option in ("Latest day of the period", "First day of the period"):
+		frappe.db.set_value("Periodic Standard Cost Settings", settings, "revaluation_posting_date", option)
+		n = option[0]
+		late = item(f"K{n}", 10)
+		pack.make_pr(late, wh, 30, 10, posting_date=str(early))
+		_switched(late, 12, today)
+		pr = pack.make_pr(late, wh, 20, 10, posting_date=str(early))
+		cx = _cancel("Purchase Receipt", pr.name, on=add_days(early, 1))
+		check(f"4: {option[:6].strip()} day - a late receipt cancelled on a date before the switch: the other 30 stay at 360",
+			_value(late) == 360, (_value(late), _amounts(cx.name)))
+		for where, on in (("today", today), ("in the previous month", add_days(prev, 3))):
+			back = item(f"L{n}{where[0]}", 10)
+			pack.make_pr(back, wh, 30, 10, posting_date=str(early))
+			pr = pack.make_pr(back, wh, 20, 10, posting_date=str(add_days(prev, 2)))   # before the switch: a zero companion
+			_switched(back, 12, today)
+			cx = _cancel("Purchase Receipt", pr.name, on=on)
+			check(f"4: {option[:6].strip()} day - a backdated receipt from before the switch, cancelled {where}: 360",
+				_value(back) == 360, (_value(back), _amounts(cx.name)))
+	frappe.db.set_value("Periodic Standard Cost Settings", settings, "revaluation_posting_date", "Latest day of the period")
 
 
 def _before_settlement(today, wh, item, day1, early, prev, last):
