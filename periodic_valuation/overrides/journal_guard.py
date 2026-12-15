@@ -26,7 +26,7 @@ def get_protected_accounts(company):
 	if cached is not None:
 		return set(cached)
 
-	from periodic_valuation.shared.accounts import get_inventory_account
+	from periodic_valuation.shared.accounts import get_all_inventory_accounts
 
 	scopes = frappe.get_all(
 		"Inventory Period Balance",
@@ -34,11 +34,8 @@ def get_protected_accounts(company):
 		fields=["item_code", "warehouse"],
 		distinct=True,
 	)
-	accounts = set()
-	for scope in scopes:
-		account = get_inventory_account(company, scope.item_code, scope.warehouse or None)
-		if account:
-			accounts.add(account)
+	# the reconciliation gate's own account set: what the gate proves, the guard protects
+	accounts = get_all_inventory_accounts(company, scopes)
 
 	frappe.cache.set_value(f"{CACHE_KEY}:{company}", list(accounts), expires_in_sec=CACHE_TTL)
 	return accounts

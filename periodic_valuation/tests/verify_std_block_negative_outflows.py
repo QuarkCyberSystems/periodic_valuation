@@ -26,6 +26,9 @@ standard-cost block can refuse.
      previous month, in which the source closes at 0, it is refused, naming
      that month, though the open month holds 50; dated in the open month it
      posts
+  10 cancelling a transfer takes its quantity out of the target: dated in the
+     previous month, in which the target closes at 0, it is refused, naming
+     that month, though the target holds 30 in the open month
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -258,5 +261,29 @@ def _run():
 			BLOCKED in msg and month in msg, msg)
 		msg = _refusal(lambda: transfer(nowdate()))
 		check("9: a transfer of 5 dated in the open month (50 at the source) posts", not msg, msg)
+
+		# ---- 10: the Cancellation of a transfer --------------------------------------------
+		tc = pack.std_item("_STD-BLOCK-NEG-TRANSFER-CX")
+		frappe.db.set_value("Item", tc, "valuation_includes_warehouse", 1)
+		for w in (wh, wh2):
+			scv = frappe.get_doc({"doctype": "Item Standard Cost Version", "company": pack.COMPANY, "item_code": tc,
+				"warehouse": w, "valid_from_year": prev.year, "valid_from_month": prev.month, "standard_cost": 10,
+				"source_type": "MANUAL_OVERRIDE"}).insert(ignore_permissions=True)
+			pack.release_or_pend(scv)
+		pack.make_pr(tc, wh, 50, 10, posting_date=on_prev)
+		moved = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer",
+			"company": pack.COMPANY, "posting_date": str(add_days(prev, 5)), "set_posting_time": 1,
+			"items": [{"item_code": tc, "qty": 20, "s_warehouse": wh, "t_warehouse": wh2}]})
+		moved.insert(ignore_permissions=True)
+		moved.submit()
+		pack.make_dn(tc, wh2, 20, posting_date=str(add_days(prev, 6)))
+		pack.make_pr(tc, wh2, 30, 10)
+		target = StdEngine(pack.COMPANY, tc, wh2)
+		check("10: setup - the target closes the previous month at 0, the open month at 30",
+			flt(target.end_qty_mtd(prev.year, prev.month)) == 0 and flt(target.end_qty_mtd(cur.year, cur.month)) == 30,
+			(target.end_qty_mtd(prev.year, prev.month), target.end_qty_mtd(cur.year, cur.month)))
+		msg = _refusal(lambda: cancel("Stock Entry", moved.name))
+		check("10: cancelling a transfer of 20, dated in the previous month (target closing 0), is refused, naming it",
+			BLOCKED in msg and month in msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")

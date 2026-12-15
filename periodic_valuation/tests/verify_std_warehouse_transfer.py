@@ -31,7 +31,9 @@ bench --site <site> execute periodic_valuation.tests.verify_std_warehouse_transf
      changed: an exact reversal of both legs (no SR - Future), the source
      back to 50 at today's 11 = 550, the target 0 / 0, the GL net zero
   H  company scope with a per-warehouse inventory account: the GL moves the
-     value between the two accounts and the identity gate stays green
+     value between the two accounts and the identity gate stays green;
+     both accounts are protected from manual and event postings (the journal
+     guard reads the gate's account set)
   I  a warehouse-scope transfer into a warehouse without a standard names it
 
 Savepoint-rolled-back; run on the throwaway site.
@@ -113,6 +115,7 @@ def _gl(voucher, accounts=None):
 
 
 def _run():
+	from periodic_valuation.overrides.journal_guard import CACHE_KEY, refuse_protected_accounts
 	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 	from periodic_valuation.shared.accounts import get_inventory_account
 
@@ -302,6 +305,14 @@ def _run():
 			{"company": pack.COMPANY, "period_year": cur.year, "period_month": cur.month}))
 		check("H: the identity gate stays green", assert_event_gl_identity(period)["ok"],
 			assert_event_gl_identity(period))
+		key = f"{CACHE_KEY}:{pack.COMPANY}"
+		frappe.cache.delete_value(key)
+		try:
+			held = [bool(_refusal(lambda a=a: refuse_protected_accounts(pack.COMPANY, [(1, a)], "Test postings")))
+				for a in (get_inventory_account(pack.COMPANY, h, wh), other)]
+		finally:
+			frappe.cache.delete_value(key)
+		check("H: the item's account and the second warehouse's own account are both protected", held == [True, True], held)
 
 		# ---- I ------------------------------------------------------------------
 		i_item = pack.std_item("_STD-WHT-I")
