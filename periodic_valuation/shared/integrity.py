@@ -56,9 +56,13 @@ def check_sle_ipb_value_drift(company=None, tolerance=0.01):
 			ipb_value = flt(row.closing_value)
 			conds = ["item_code = %(item)s", "is_cancelled = 0", "company = %(company)s"]
 			params = {"item": it.name, "company": row.company}
-			if it.valuation_includes_warehouse and row.warehouse:
+			if it.valuation_includes_warehouse:
+				# a per-warehouse item is valued warehouse by warehouse: a
+				# balance row without a warehouse holds no stock of its own and
+				# must stay at zero, never stand for the whole item
+				# (TSK-2026-01150: MH S73 / S75 against their whole ledgers)
 				conds.append("warehouse = %(warehouse)s")
-				params["warehouse"] = row.warehouse
+				params["warehouse"] = row.warehouse or ""
 			sle_value = flt(
 				frappe.db.sql(
 					"select sum(stock_value_difference) from `tabStock Ledger Entry` where "

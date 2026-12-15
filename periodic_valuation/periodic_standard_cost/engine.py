@@ -264,7 +264,7 @@ def std_reason_code(trans, reversal_of=None):
 	return {
 		"Beg": "opening", "Rec": "receipt", "REC (BD)": "receipt", "REC (BY)": "receipt",
 		"Iss": "issue", "Issue (BD)": "issue", "Issue (BY)": "issue",
-		"PR": "purchase_return", "SR": "sales_return", "LC": "landed_cost",
+		"PR": "purchase_return", "SR": "sales_return", "LC": "landed_cost", "TR": "transfer",
 		"SR - Future": "previous_period_return", "Rev Fut-Re": "previous_return_adjust",
 		"SC+": "count_diff", "SC-": "count_diff",
 		"Rev Beg": "revaluation", "REV In": "revaluation", "REV out": "revaluation",
@@ -303,6 +303,19 @@ def _derive_std_intent(trans, reversal_of=None):
 	if trans in ("PR", "SR", "SR - Future"):
 		return "RETURN_WITH_REFERENCE"
 	return "NEW_CURRENT_STD_MOVEMENT"
+
+
+# the movements a warehouse transfer's out-leg posts as (kernel._post_transfer_std)
+TRANSFER_OUT_TRANS = ("Iss", "Issue (BD)", "Issue (BY)")
+
+
+def transfer_target(leg):
+	"""The warehouse a transfer out-leg event moved its units to: its paired
+	in-leg, posted from the same document row."""
+	return frappe.db.get_value("Inventory Valuation Event", {
+		"source_doctype": leg.source_doctype, "source_docname": leg.source_docname,
+		"source_detail_name": leg.source_detail_name, "item_code": leg.item_code,
+		"reason_code": "transfer", "qty_adj": (">", 0), "reversal_of": ("is", "not set")}, "warehouse")
 
 
 class StdEngine:
@@ -433,8 +446,10 @@ class StdEngine:
 					title=_("UOM Rounding Tolerance"),
 				)
 
+		# the revaluation of units moved out by transfer posts on its own, per
+		# target warehouse (DR-77); the drift guard measures the rest
 		if trans in ("Rev Beg", "REV In", "REV out") and t_sc_override is not None \
-				and sc is not None and ac is not None:
+				and sc is not None and ac is not None and (extra or {}).get("reason_code") != "transfer":
 			expected_qty = self._reval_qty_at(trans, ent, sc_new=flt(sc), sc_old=flt(ac))
 			# the out bucket can be net NEGATIVE (SC+ dominated) - compare magnitudes
 			expected = abs(abs(flt(sc) - flt(ac)) * expected_qty)
@@ -593,6 +608,11 @@ class StdEngine:
 			return [(a.stock, s), (a.ppv, u - s), (offset_override or a.grir, -u)]
 		if trans == "SR":
 			return [(a.stock, s), (a.customer_cogs, -s)]
+		if trans == "TR":
+			# company-scope transfer between warehouses on different inventory
+			# accounts: each leg moves its own warehouse's account against the
+			# transfer clearing account (nets to zero on the transfer)
+			return [(a.stock, s), (offset_override, -s)] if offset_override else []
 		if trans == "LC":
 			return [(a.ppv, u), (offset_override or a.grir, -u)]
 		if trans == "SC+":
@@ -604,13 +624,17 @@ class StdEngine:
 			return [(a.stock, s), (a.reserve, -s)]
 		if trans in ("REV out", "REV out Reverse"):
 			# t_sc convention: -(delta x out_qty). SC increase (delta>0) -> s<0 ->
-			# Dr COGS Adjustment / Cr Stock; SC decrease flips both legs.
-			return [(a.cogs_adj, -s), (a.stock, s)]
+			# Dr COGS Adjustment / Cr Stock; SC decrease flips both legs. Units
+			# moved out by transfer: the Stock Transfer Clearing Account, which
+			# the target's transfer variance empties (DR-77)
+			return [(offset_override or a.cogs_adj, -s), (a.stock, s)]
 		if trans == "Issue (BD) - Rev":
 			# same-FY: consumption tops up at current SC and inventory gives
 			# back the triplet's overshoot on the departed units (workbooks:
-			# MTD r26, YTD issue-backdated r34 - COGS <-> Inventory)
-			return [(a.cogs_adj, -s), (a.stock, s)]
+			# MTD r26, YTD issue-backdated r34 - COGS <-> Inventory); a
+			# transfer's out-leg tops up the target's transfer variance through
+			# the clearing account instead (DR-77)
+			return [(offset_override or a.cogs_adj, -s), (a.stock, s)]
 		if trans == "Issue (BY) - Rev":
 			# cross-FY: prior-FY COGS is closed - Inventory <-> Reserve
 			return [(a.reserve, -s), (a.stock, s)]
@@ -856,6 +880,8 @@ class StdEngine:
 					in_qty += flt(e.qty_adj)
 				elif e.std_trans in ("Iss", "Issue (BD)", "Issue (BY)", "SC-", "SR", "SC+"):
 					out_qty += -flt(e.qty_adj)
+			if trans == "REV out":
+				out_qty -= sum(self.moved_out_qty(ent.year, ent.month, until=ent).values())
 			return {"Rev Beg": beg, "REV In": in_qty, "REV out": out_qty}.get(trans, 0.0)
 
 		year = ent.year
@@ -876,7 +902,41 @@ class StdEngine:
 				out_qty += -flt(e.qty_adj)
 			elif e.std_trans in ("SR", "SC+"):
 				out_qty += -flt(e.qty_adj)
+		if trans == "REV out":
+			out_qty -= sum(self.moved_out_qty(year, until=ent).values())
 		return {"Rev Beg": beg, "REV In": in_qty, "REV out": out_qty}.get(trans, 0.0)
+
+	def moved_out_qty(self, year, month=None, until=None):
+		"""Units this warehouse moved out by warehouse transfer - the transfer
+		out-legs, net of their cancellations - in the month (`month` given,
+		MTD) or the year, posted on or before `until`: {target warehouse:
+		qty}. A revaluation of the source's issues gives these units' share to
+		the target's transfer variance, not to COGS Adjustment (DR-77). Only
+		an item valued per warehouse moves stock between scopes."""
+		if not self.include_warehouse:
+			return {}
+		filters = dict(self._scope_filters(), period_year=year, std_trans=("in", TRANSFER_OUT_TRANS))
+		if month:
+			filters["period_month"] = month
+		moved = {}
+		for e in frappe.get_all("Inventory Valuation Event", filters=filters,
+				fields=["name", "item_code", "qty_adj", "reason_code", "reversal_of", "posting_date",
+					"source_doctype", "source_docname", "source_detail_name"]):
+			if until and getdate(e.posting_date) > getdate(until):
+				continue
+			leg = e
+			if e.reason_code != "transfer":
+				if not e.reversal_of:
+					continue
+				leg = frappe.db.get_value("Inventory Valuation Event", e.reversal_of,
+					["name", "item_code", "reason_code", "source_doctype", "source_docname", "source_detail_name"],
+					as_dict=True)
+				if not leg or leg.reason_code != "transfer":
+					continue
+			target = transfer_target(leg)
+			if target:
+				moved[target] = moved.get(target, 0.0) - flt(e.qty_adj)
+		return {w: q for w, q in moved.items() if flt(q, 6)}
 
 	# --------------------------------------------------------- close period
 	def _assert_prior_fy_closed(self, year):
@@ -1141,9 +1201,8 @@ class StdEngine:
 			return
 		from periodic_valuation.periodic_moving_average.kernel import (
 			ScopeState,
-			ensure_physical_warehouse,
 			recompute_closing,
-			write_value_sle,
+			write_scope_value_sle,
 		)
 		from periodic_valuation.shared.periods import get_period
 
@@ -1175,9 +1234,13 @@ class StdEngine:
 			# back on day 1, so without these rows every core stock report is
 			# off by es_var between the two dates (and for good under
 			# FULL_SETTLE, which posts no reverse leg).
-			write_value_sle(ensure_physical_warehouse(scope), ipb,
+			# (a company-scope item held in several warehouses shares both
+			# legs by the settled month's closing quantities, so they net
+			# warehouse by warehouse)
+			write_scope_value_sle(scope, ipb,
 				source=("Inventory Period Settlement", sett.name, None),
-				posting_date=leg_dates[(py, pm)], value_delta=r2(amount))
+				posting_date=leg_dates[(py, pm)], value_delta=r2(amount),
+				shares_as_of=leg_dates[(year, month)])
 
 	def _stamp_ipb_settlement(self, sett, year, month, sc):
 		"""Reporting snapshot on the scope's Inventory Period Balance row."""

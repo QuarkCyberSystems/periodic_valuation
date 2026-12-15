@@ -16,6 +16,7 @@
   "cb1",
   "customer_cogs_account",
   "fy_carry_forward_account",
+  "transfer_clearing_account",
   "sec2",
   "default_settlement_view",
   "year_end_variance_carryforward",
@@ -139,6 +140,13 @@
    "label": "Mark/Release Separation Required",
    "default": "0",
    "description": "When ON, the user who Marked a Standard Cost Estimate cannot also Release it (segregation of duties)."
+  },
+  {
+   "fieldname": "transfer_clearing_account",
+   "fieldtype": "Link",
+   "options": "Account",
+   "label": "Stock Transfer Clearing Account",
+   "description": "A warehouse transfer of an item valued per warehouse (Valuation Includes Warehouse) credits the source warehouse's inventory against this account at the source standard and debits the target's inventory against it at the target standard; the difference goes to the PPV account as transfer variance. It nets to zero on every transfer."
   }
  ],
  "idx": 0,

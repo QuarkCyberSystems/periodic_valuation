@@ -635,20 +635,22 @@ def section_e(company, wh, today):
 	if not frappe.db.exists("Warehouse", wh2):
 		frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "_TCV Stores 2",
 			"company": company}).insert(ignore_permissions=True)
-	try:
-		se = frappe.get_doc({"doctype": "Stock Entry", "company": company,
-			"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
-			"items": [{"item_code": item, "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
-				"transfer_qty": 5, "uom": frappe.db.get_value("Item", item, "stock_uom"),
-				"conversion_factor": 1}]})
-		se.insert(ignore_permissions=True)
-		se.submit()
-		tc(29, "warehouse transfer refused for STD items (v1 scope decision)", False, "submitted")
-	except frappe.ValidationError as e:
-		tc(29, "warehouse transfer refused for STD items (v1 scope decision)",
-			"not supported" in str(e).lower(), str(e)[:120])
-	note(29, "plan's T1 same-SC transfer scenario superseded: transfers deferred "
-		"out of the v1 build (kernel refuses with a clear message)")
+	# plan TC29 (T1, same standard across warehouses): a pure inventory move,
+	# no variance event. Built for client ticket TSK-2026-01165 point 4
+	# (01/12/2026), replacing the v1 refusal; warehouse-scope transfers are in
+	# verify_std_warehouse_transfer
+	se = frappe.get_doc({"doctype": "Stock Entry", "company": company,
+		"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
+		"items": [{"item_code": item, "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
+			"transfer_qty": 5, "uom": frappe.db.get_value("Item", item, "stock_uom"),
+			"conversion_factor": 1}]})
+	se.insert(ignore_permissions=True)
+	se.submit()
+	ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": se.name},
+		fields=["std_trans", "qty_adj", "in_flag", "out_flag", "ppv_without_sett", "rev_flag"])
+	tc(29, "T1 same-SC transfer is a pure inventory move with no variance event",
+		sorted((e.std_trans, flt(e.qty_adj)) for e in ev) == [("TR", -5), ("TR", 5)]
+		and not any(e.in_flag or e.out_flag or e.ppv_without_sett or e.rev_flag for e in ev), ev)
 
 	# ---- TC31: cutover / go-live opening via Stock Reconciliation -> Beg
 	i31 = std_item("_TCV-E31")

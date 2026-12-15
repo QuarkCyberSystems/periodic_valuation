@@ -37,6 +37,19 @@ class ItemStandardCostVersion(Document):
 
 		include_wh = frappe.get_cached_value("Item", self.item_code, "valuation_includes_warehouse")
 		self.warehouse = self.warehouse if include_wh else None
+		# an item valued per warehouse is priced warehouse by warehouse: a
+		# version without one would price the warehouses' movements while its
+		# release revalues none of their stock (client ticket TSK-2026-01150,
+		# 07/12/2026: MH S73's transfer priced at a blank 3,000 instead of the
+		# warehouses' 500 / 300). Checked when a version is made or released,
+		# so one already on the books can still be superseded.
+		if include_wh and not self.warehouse and (
+				self.is_new() or (self.status == "RELEASED" and self.has_value_changed("status"))):
+			frappe.throw(
+				_("{0} is valued per warehouse: choose the Warehouse this standard cost is for.").format(
+					self.item_code),
+				title=_("Warehouse Required"),
+			)
 
 		# DR-23: a release may not target a frozen month. A version re-stamped
 		# under the DR-50 amendment was released while its valid-from month was
@@ -493,6 +506,9 @@ class ItemStandardCostVersion(Document):
 		assert_posting_allowed(self.company, post_date)
 		delta = flt(self.standard_cost) - old_sc
 
+		# units moved out by warehouse transfer: their share is the target's
+		# transfer variance, posted per target below (DR-77)
+		moved = engine.moved_out_qty(today.year, today.month if engine.view == "MTD" else None, until=today)
 		if engine.view == "MTD":
 			beg = engine.beg_qty_mtd(today.year, today.month)
 			in_qty = engine.in_qty_mtd(today.year, today.month)
@@ -500,7 +516,8 @@ class ItemStandardCostVersion(Document):
 		else:
 			beg = engine._reval_qty_at("Rev Beg", today, sc_new=flt(self.standard_cost), sc_old=old_sc)
 			in_qty = engine._reval_qty_at("REV In", today, sc_new=flt(self.standard_cost), sc_old=old_sc)
-			out_qty = engine._reval_qty_at("REV out", today, sc_new=flt(self.standard_cost), sc_old=old_sc)
+			out_qty = engine._reval_qty_at("REV out", today, sc_new=flt(self.standard_cost), sc_old=old_sc) \
+				+ sum(moved.values())
 
 		source = (self.doctype, self.name)
 		posted = False
@@ -512,13 +529,23 @@ class ItemStandardCostVersion(Document):
 					sc=self.standard_cost, ac=old_sc, t_sc_override=amount,
 					cost_version=self.name, entry_date=today)
 				posted = True
-		out_amount = r2(-(delta * out_qty))
+		out_amount = r2(-(delta * (out_qty - sum(moved.values()))))
 		rev_amount = r2(delta * beg) + r2(delta * in_qty)
 		if out_amount:
 			engine.post(trans="REV out", posting_date=post_date, source=source,
 				sc=self.standard_cost, ac=old_sc, t_sc_override=out_amount,
 				cost_version=self.name, entry_date=today)
 			posted = True
+		from periodic_valuation.periodic_standard_cost.kernel import post_moved_revaluation
+
+		for target_wh, qty in sorted(moved.items()):
+			amount = r2(-(delta * qty))
+			if amount:
+				post_moved_revaluation(engine, target_wh, trans="REV out", posting_date=post_date,
+					amount=amount, source=source, sc=self.standard_cost, ac=old_sc, cost_version=self.name,
+					entry_date=today)
+				out_amount = r2(out_amount + amount)
+				posted = True
 		if not posted and not prior_period:
 			self._record_zero_revaluation(engine, "Rev Beg", post_date, old_sc)
 

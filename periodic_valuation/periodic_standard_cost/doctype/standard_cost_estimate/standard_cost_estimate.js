@@ -2,6 +2,9 @@
 // License: GNU General Public License v3. See license.txt
 
 frappe.ui.form.on("Standard Cost Estimate", {
+	setup(frm) {
+		frm.set_query("warehouse", () => ({ filters: { company: frm.doc.company, is_group: 0 } }));
+	},
 	refresh(frm) {
 		if (frm.is_new()) return;
 		const call = (method) =>
