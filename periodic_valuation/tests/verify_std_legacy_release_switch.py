@@ -25,6 +25,8 @@ revalued once (Rev Rel).
   5  settlement: the release's amount is shared over ending stock and the
      consumption since D (R015); a switch on day 1 settles as the whole-month
      split (R017); nothing consumed since D, all to ending stock (R018)
+     A receipt of that month reversed after it is settled leaves the share as
+     settled: no correction row
   6  YTD: a switch in the previous month is shared by the consumption since it
      across both months (R020)
   7  FULL_SETTLE December gives the release amount to consumption (R019)
@@ -180,6 +182,8 @@ def _close(a, b):
 def _run(today):
 	day1, last = get_first_day(today), get_last_day(today)
 	early, prev, nxt = add_days(day1, 1), get_first_day(add_months(day1, -1)), add_days(last, 1)
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
 	frappe.db.savepoint("std_legacy_switch")
 	try:
 		wh, _wh2 = pack.ensure_company()
@@ -202,10 +206,23 @@ def _run(today):
 		later = _before_settlement(today, wh, item, day1, early, prev, last)
 		_form_and_migration(today, wh, item, early, prev, last, nxt)
 
+		# a receipt on hand at a switch, its month settled below, cancelled after
+		h = item("SETTLED", 10)
+		kept = pack.make_pr(h, wh, 20, 11, posting_date=str(early))
+		pack.make_pr(h, wh, 60, 11, posting_date=str(early))
+		_switched(h, 12, today)
+		pack.make_dn(h, wh, 30, posting_date=str(today))
+
 		# the period machine rolls once; the current month is then settled
 		pack.open_month_after(today)
 		for settle in later:
 			settle()
+		settled = _settle(h, today)
+		engine = StdEngine(pack.COMPANY, h)
+		received = frappe.get_doc("Inventory Valuation Event", {"source_docname": kept.name, "std_trans": "Rec"})
+		row = engine.correct_settled_consumption([received], ("Purchase Receipt", kept.name, received.source_detail_name), nxt)
+		check("5: a receipt of the settled month reversed later corrects nothing: the 160 stays shared by the switch's rule",
+			row is None and flt(engine._switch_revaluations(today.year, today.month, flt(settled.es_qty))[0]) == -160, row)
 		_december(today, wh)
 	finally:
 		frappe.db.rollback(save_point="std_legacy_switch")

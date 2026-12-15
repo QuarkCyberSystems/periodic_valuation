@@ -1449,6 +1449,13 @@ class StdEngine:
 			settled = [] if getdate(posting_date).year == year else [x for x in settled if x.period_year == year][-1:]
 		if not settled:
 			return None
+		# a cost that switched at its release (before 06/10/2026) had its
+		# revaluation shared by the consumption since the switch, not over the
+		# whole month (_switch_revaluations): the share is left as settled, as
+		# working it out by the month's quantities would correct the difference
+		# between the two rules, not the document
+		if any(self._switch_revaluations(x.period_year, x.period_month, flt(x.es_qty))[0] for x in settled):
+			return None
 
 		changes = self.cost_changes_since(primary)
 		consumed, carried_qty, carried_var = 0.0, 0.0, 0.0
@@ -1469,7 +1476,7 @@ class StdEngine:
 			variance = flt(sett.variance) + d_var
 			basis = flt(sett.beg_qty) + flt(sett.in_qty) + carried_qty + d_in
 			out = flt(sett.out_qty) + d_out
-			if flt(sett.variance) and not flt(sett.es_var) and flt(sett.es_qty):
+			if month[1] == 12 and flt(sett.variance) and not flt(sett.es_var) and flt(sett.es_qty):
 				share = variance  # FULL_SETTLE_AT_YEAR_END: all to consumption
 			else:
 				share = r2(variance * out / basis) if basis else 0.0
