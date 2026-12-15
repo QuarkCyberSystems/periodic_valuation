@@ -7,7 +7,7 @@ Rolled back unless commit=True.
 
 import frappe
 
-from periodic_valuation.tests.uat_std_pack import release_or_pend
+from periodic_valuation.tests.uat_std_pack import receipt_label, release_or_pend
 from frappe.utils import flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import make_dn, make_pr
@@ -191,7 +191,7 @@ def run_reversals(company, wh):
 	# the movement's mirror (a backdated original also has a companion)
 	mirror = [x for x in mirror if not x.std_trans.endswith(" - Rev")]
 	check("open-period reversal mirrors original (SC -1000 / AC -1200, linked)",
-		mirror and mirror[0].std_trans in ("Rec", "REC (BD)") and flt(mirror[0].total_sc) == -1000
+		mirror and mirror[0].std_trans == receipt_label(today, company) and flt(mirror[0].total_sc) == -1000
 		and flt(mirror[0].total_ac) == -1200 and mirror[0].reversal_of, str(mirror))
 	gl = frappe.get_all("GL Entry", filters={"voucher_no": cxl.name, "is_cancelled": 0},
 		fields=["debit", "credit"])
