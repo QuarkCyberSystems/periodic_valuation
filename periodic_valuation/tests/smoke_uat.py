@@ -10,7 +10,7 @@ STD: STD UAT Test Script v1 (TC-A1..TC-G)
 
 import frappe
 
-from periodic_valuation.tests.uat_std_pack import release_or_pend
+from periodic_valuation.tests.uat_std_pack import receipt_label, release_or_pend
 from frappe.utils import add_months, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import ipb, ipb_period, make_dn, make_item, make_pr
@@ -602,8 +602,9 @@ def run_std(company, wh):
 	# quantity to the re-priced standard (STD-017, DR-66)
 	mirror = [x for x in mirror if x.reversal_of and not x.std_trans.endswith(" - Rev")]
 	# C1 rolled the machine: today's month is now PREV_OPEN_UNSETTLED, so the
-	# receipt is a Backdate Transaction (DR-64) and posted REC (BD) + companion
-	tc("STD TC-F1", mirror and mirror[0].std_trans in ("Rec", "REC (BD)")
+	# receipt is a Backdate Transaction (DR-64) and posted REC (BD) + companion -
+	# REC (BY) in December, when the month rolled open is next January
+	tc("STD TC-F1", mirror and mirror[0].std_trans == receipt_label(today, company)
 		and flt(mirror[0].total_sc) == -1000 and flt(mirror[0].total_ac) == -1200
 		and mirror[0].reversal_of, str(mirror))
 

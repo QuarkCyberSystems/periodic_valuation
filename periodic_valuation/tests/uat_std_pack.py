@@ -129,6 +129,22 @@ def make_period(year, month, status):
 	return doc.name
 
 
+def receipt_label(day, company=None):
+	"""The label a receipt dated `day` must post with in the period machine's
+	present state (DR-09, DR-64): plain Rec in the OPEN month; in a previous
+	open month, REC (BD), or REC (BY) when the OPEN month is in the next year.
+	A suite that has rolled the machine past today's month gets (BD) from
+	January to November and (BY) in December, when the OPEN month is January."""
+	from frappe.utils import getdate
+
+	from periodic_valuation.shared.periods import current_period_day, get_period
+
+	company, day = company or COMPANY, getdate(day)
+	if get_period(company, day).status != "PREV_OPEN_UNSETTLED":
+		return "Rec"
+	return "REC (BD)" if current_period_day(company).year == day.year else "REC (BY)"
+
+
 def open_month_after(d, company=None):
 	"""Move the period machine on so the month of `d` can be settled (DR-69:
 	a month is settled while it is previous-open): its month becomes
