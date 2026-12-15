@@ -24,6 +24,18 @@ current month as her October:
   8  YTD: the period is the fiscal year - a return within the year nets
   9  DR-73: a purchase return dated in the previous month is bridged into
      the current month's standard
+  10 DR-73: so is a sales return, the quantity coming back in: 3 returned at
+     800, the current month at 850, Return - Rev +150 to the Revaluation
+     Reserve
+  11 DR-73 with DR-74: an SR - Future itself dated in the previous month - an
+     issue of the month before it - posts there at that month's standard and
+     is bridged into the current month
+  12 DR-74: an issue entered late (Issue (BD)) cost its standard plus its
+     bridge; its return reverses each against the account that carried it,
+     COGS and COGS Adjustment
+
+After 10 to 12 the item's value in the stock ledger and the GL is its
+quantity at the standard in force.
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -86,6 +98,20 @@ def _return(dn, qty, posting_date):
 	return ret
 
 
+def _closes(case, item, *months):
+	"""Each (name, month, quantity, standard) closes at its own standard."""
+	want = [(qty, qty * sc) for _name, _month, qty, sc in months]
+	got = [(flt(r.closing_qty), flt(r.closing_value, 2)) for r in (_ipb(item, month) for _name, month, _qty, _sc in months)]
+	check(f"{case}: " + ", ".join(f"the {name} month closes {qty} x {sc} = {qty * sc:,}" for name, _month, qty, sc in months),
+		got == want, got)
+
+
+def _at_standard(case, item, qty, sc):
+	got = pack.stock_position(item)
+	check(f"{case}: the item is worth {qty} x {sc}, the standard in force = {qty * sc:,}",
+		got == (qty, qty * sc, qty * sc, sc), got)
+
+
 def _accounts():
 	a = pack.acct()
 	from periodic_valuation.periodic_standard_cost.engine import get_std_setting
@@ -93,7 +119,8 @@ def _accounts():
 	return {"stock": a.stock, "cogs": frappe.get_cached_value("Company", pack.COMPANY, "default_expense_account"),
 		"cogs_adj": get_std_setting(pack.COMPANY, "cogs_adjustment_account"),
 		"reserve": get_std_setting(pack.COMPANY, "std_reval_reserve_account"),
-		"ppv": get_std_setting(pack.COMPANY, "ppv_account")}
+		"ppv": get_std_setting(pack.COMPANY, "ppv_account"),
+		"customer_cogs": get_std_setting(pack.COMPANY, "customer_cogs_account")}
 
 
 def _run():
@@ -112,6 +139,7 @@ def _run():
 
 	def setup():
 		frappe.db.savepoint("ppr")
+		pack.freeze_open_periods()
 		periods = (pack.make_period(prev.year, prev.month, "PREV_OPEN_UNSETTLED"),
 			pack.make_period(cur.year, cur.month, "OPEN"))
 		frappe.db.set_value("Periodic Standard Cost Settings", {"company": pack.COMPANY},
@@ -225,7 +253,7 @@ def _run():
 		pack.make_pr(it, wh, 10, 120, posting_date=str(prev))
 		dn = pack.make_dn(it, wh, 1, posting_date=str(add_days(prev, 4)))
 		pack.scv_release(it, cur.year, cur.month, 150)
-		ret = _return(dn, 1, add_days(cur, 4))
+		ret = _return(dn, 1, min(today, add_days(cur, 4)))  # its Cancellation is dated today, never before it
 		frappe.get_doc({"doctype": "Item Standard Cost Version", "company": pack.COMPANY, "item_code": it,
 			"valid_from_year": prev.year, "valid_from_month": prev.month, "standard_cost": 170,
 			"source_type": "MANUAL_OVERRIDE"}).insert(ignore_permissions=True).release()
@@ -285,5 +313,76 @@ def _rest(today, cur, prev, wh, a, setup):
 		check("9: the current month's stock stands at its standard: 6 x 850 = 5,100",
 			flt(row.closing_qty) == 6 and flt(row.closing_value) == 5100, f"{row.closing_qty} {row.closing_value}")
 		frappe.db.rollback(save_point="ppr")
+
+		# ---- 10: DR-73 backdated sales return -----------------------------------------------
+		setup()
+		it = pack.std_item("_PPR-BDSR")
+		pack.scv_release(it, prev.year, prev.month, 800)
+		pack.make_pr(it, wh, 10, 820, posting_date=str(prev))
+		dn = pack.make_dn(it, wh, 4, posting_date=str(add_days(prev, 4)))
+		pack.scv_release(it, cur.year, cur.month, 850)
+		ret = _return(dn, 3, add_days(prev, 10))
+		sr, bridge = _events(it, "SR"), _events(it, "Return - Rev")
+		check("10: the backdated sales return posts SR 3 x 800 = 2,400 in its month, bridged +3 x (850 - 800) = +150 on day 1",
+			[(flt(e.qty_adj), flt(e.total_sc)) for e in sr] == [(3, 2400)]
+			and [(flt(e.total_sc), getdate(e.posting_date)) for e in bridge] == [(150, cur)], (sr, bridge))
+		check("10: GL Dr Stock 2,550 / Cr Customer COGS 2,400 / Cr Revaluation Reserve 150",
+			_gl(ret.name, a) == {"stock": 2550, "customer_cogs": -2400, "reserve": -150}, _gl(ret.name, a))
+		_closes("10", it, ("previous", prev, 9, 800), ("current", cur, 9, 850))
+		_at_standard("10", it, 9, 850)
+		frappe.db.rollback(save_point="ppr")
+
+		# ---- 11: an SR - Future dated in the previous month -----------------------------------
+		setup()
+		before = add_months(prev, -1)
+		pack.freeze_open_periods()
+		pack.make_period(before.year, before.month, "OPEN")
+		it = pack.std_item("_PPR-SRF-BD")
+		pack.scv_release(it, before.year, before.month, 120)
+		pack.make_pr(it, wh, 10, 120, posting_date=str(before))
+		dn = pack.make_dn(it, wh, 3, posting_date=str(add_days(before, 4)))
+		pack.open_month_after(before)
+		pack.scv_release(it, prev.year, prev.month, 150)
+		pack.open_month_after(prev)
+		pack.scv_release(it, cur.year, cur.month, 200)
+		ret = _return(dn, 2, add_days(prev, 9))
+		sr, bridge = _events(it, "SR - Future"), _events(it, "Return - Rev")
+		check("11: the return posts SR - Future in the previous month: stock 2 x 150 = 300, the issue's cost 2 x 120 = 240",
+			[(flt(e.total_sc), flt(e.total_ac), getdate(e.posting_date)) for e in sr] == [(300, 240, add_days(prev, 9))], sr)
+		check("11: it is bridged into the current month: 2 x (200 - 150) = +100 on day 1",
+			[(flt(e.total_sc), getdate(e.posting_date)) for e in bridge] == [(100, cur)], bridge)
+		check("11: GL Dr Stock 400 / Cr COGS 240 / Cr Revaluation Reserve 60 + 100",
+			_gl(ret.name, a) == {"stock": 400, "cogs": -240, "reserve": -160}, _gl(ret.name, a))
+		counts = [(flt(r.reversed_from_previous_qty), flt(r.reversed_in_later_qty)) for r in
+			(_ipb(it, before), _ipb(it, prev), _ipb(it, cur))]
+		check("11: counted once - Reversed in Later Periods 2 on the issue's month, From Previous Periods 2 on the return's",
+			counts == [(0, 2), (2, 0), (0, 0)], counts)
+		_closes("11", it, ("issue's", before, 7, 120), ("previous", prev, 9, 150), ("current", cur, 9, 200))
+		_at_standard("11", it, 9, 200)
+		frappe.db.rollback(save_point="ppr")
+
+		# ---- 12: the return of a backdated issue ------------------------------------------------
+		if prev.year == cur.year:
+			setup()
+			it = pack.std_item("_PPR-BDISS")
+			pack.scv_release(it, prev.year, prev.month, 120)
+			pack.make_pr(it, wh, 10, 120, posting_date=str(prev))
+			pack.scv_release(it, cur.year, cur.month, 150)
+			dn = pack.make_dn(it, wh, 2, posting_date=str(add_days(prev, 4)))     # late: 120 + a bridge of 30 a unit
+			pack.scv_release(it, cur.year, cur.month, 180)                        # not part of what the issue cost
+			check("12: setup - the late issue posts Issue (BD) 240 and a bridge of 2 x (150 - 120) = 60 to COGS Adjustment",
+				[flt(e.total_sc) for t in ("Issue (BD)", "Issue (BD) - Rev") for e in _events(it, t)] == [-240, -60]
+				and _gl(dn.name, a) == {"stock": -300, "cogs": 240, "cogs_adj": 60}, _gl(dn.name, a))
+			ret = _return(dn, 1, today)
+			sr = _events(it, "SR - Future")
+			check("12: returning 1 of the 2 posts SR - Future: stock 180, the issue's cost 120 + 30 = 150",
+				[(flt(e.total_sc), flt(e.total_ac)) for e in sr] == [(180, 150)], sr)
+			check("12: GL Dr Stock 180 / Cr COGS 120 / Cr COGS Adjustment 30 / Cr Revaluation Reserve 30",
+				_gl(ret.name, a) == {"stock": 180, "cogs": -120, "cogs_adj": -30, "reserve": -30}, _gl(ret.name, a))
+			_closes("12", it, ("previous", prev, 8, 120), ("current", cur, 9, 180))
+			_at_standard("12", it, 9, 180)
+			frappe.db.rollback(save_point="ppr")
+		else:
+			print("SKIP 12: the previous month is in the prior fiscal year, where a late issue is an Issue (BY)")
 	finally:
 		frappe.db.rollback(save_point="ppr")
