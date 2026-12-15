@@ -25,7 +25,7 @@ records the supersession. Rolled back unless commit=True.
 
 import frappe
 
-from periodic_valuation.tests.uat_std_pack import release_or_pend
+from periodic_valuation.tests.uat_std_pack import open_month_after, release_or_pend
 from frappe.utils import add_days, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import make_dn, make_pr
@@ -684,6 +684,11 @@ def section_e(company, wh, today):
 	i32 = std_item("_TCV-E32")
 	scv_release(company, i32, today.year, today.month, 10)
 	make_pr(i32, wh, 10, 11)  # pending variance 10 in the open period
+	# the view change settles the pending month first, and a month is settled
+	# once the next is open (DR-69): Open Next Period, inside a savepoint so
+	# the later sections still post into this month as the OPEN one
+	frappe.db.savepoint("tc32_next_period")
+	open_month_after(today, company)
 	isvc = frappe.get_doc({"doctype": "Item Settlement View Change", "company": company,
 		"item_code": i32, "to_view": "YTD", "reason": "design TC32"})
 	isvc.insert(ignore_permissions=True)
@@ -706,6 +711,8 @@ def section_e(company, wh, today):
 	tc(32, "pending variance force-settled UNDER THE OLD VIEW before the flip",
 		forced and forced[0].settlement_view == "MTD" and flt(forced[0].es_var, 2) == 10,
 		str(forced))
+	frappe.db.rollback(save_point="tc32_next_period")
+	frappe.clear_document_cache("Item", i32)
 
 
 # ===================================================================== F
@@ -728,6 +735,10 @@ def section_f(company, wh, today):
 	scv_release(company, i33, today.year, today.month, 10)
 	make_pr(i33, wh, 100, 12)   # PPV 200
 	make_dn(i33, wh, 20)        # end 80 of 100
+	# the month is settled once the next is open (DR-69); the savepoint keeps
+	# this month OPEN for the later sections
+	frappe.db.savepoint("tc33_next_period")
+	open_month_after(today, company)
 	e33 = StdEngine(company, i33, wh)
 	s33 = e33.close_period(year=today.year, month=today.month, sc=10, source=("Item", i33))
 	tc(33, "current-month close: es 160 / out 40 on 200 pool",
@@ -739,6 +750,7 @@ def section_f(company, wh, today):
 	tc(33, "IPB settlement stamps (reference 800 / inv total 160 / cons total 40)",
 		b and flt(b.closing_reference_value, 2) == 800
 		and flt(b.settlement_inventory_total, 2) == 160, str(b))
+	frappe.db.rollback(save_point="tc33_next_period")
 
 	# ---- TC36: multi-item settlement run over one period
 	pairs = []
@@ -1305,6 +1317,18 @@ def run(commit=False):
 	frappe.db.set_single_value("Buying Settings", "maintain_same_rate", 0)
 	frappe.db.set_single_value("Accounts Settings", "over_billing_allowance", 50)
 	today = getdate(nowdate())
+	# the two open months the sections post into: the previous month
+	# previous-open (backdated scenarios), this month OPEN. A fresh site has
+	# no periods, and the first posting opens only the current month.
+	for when, status in ((add_days(get_first_day(today), -1), "PREV_OPEN_UNSETTLED"), (today, "OPEN")):
+		name = frappe.db.get_value("Inventory Period",
+			{"company": company, "period_year": when.year, "period_month": when.month})
+		if not name:
+			doc = frappe.get_doc({"doctype": "Inventory Period", "company": company,
+				"start_date": str(get_first_day(when))})
+			doc.flags.ignore_validate = True
+			name = doc.insert(ignore_permissions=True).name
+		frappe.db.set_value("Inventory Period", name, "status", status, update_modified=False)
 
 	sections = [section_a, section_b, section_c, section_d, section_e,
 		section_f, section_g, section_h, section_i, section_j, section_k, section_l]
@@ -1324,3 +1348,5 @@ def run(commit=False):
 		frappe.db.commit()
 	else:
 		frappe.db.rollback()
+	if failed:
+		raise Exception(f"{len(failed)} STD design checks failed: " + "; ".join(x[0] for x in failed))

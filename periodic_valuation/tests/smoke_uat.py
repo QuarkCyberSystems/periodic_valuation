@@ -10,7 +10,7 @@ STD: STD UAT Test Script v1 (TC-A1..TC-G)
 
 import frappe
 
-from periodic_valuation.tests.uat_std_pack import release_or_pend
+from periodic_valuation.tests.uat_std_pack import receipt_label, release_or_pend
 from frappe.utils import add_months, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import ipb, ipb_period, make_dn, make_item, make_pr
@@ -89,12 +89,14 @@ def run_map(company, wh, prior):
 	tc("MAP TC-A2", flt(b.closing_qty) == 70 and flt(b.closing_value, 2) == 700,
 		f"{b.closing_qty}/{b.closing_value}")
 
-	# --- A3 blend + no RIV
-	make_pr(a, wh, 50, 20)
+	# --- A3 blend + no RIV for this item (other apps' FIFO items on the same
+	# company queue RIVs of their own; they say nothing about MAP)
+	pr3 = make_pr(a, wh, 50, 20)
 	b = ipb(a)
-	tc("MAP TC-A3", flt(b.moving_avg_price, 4) == 14.1667
-		and not frappe.db.exists("Repost Item Valuation", {"company": company}),
-		str(b.moving_avg_price))
+	rivs = frappe.get_all("Repost Item Valuation", filters={"company": company},
+		or_filters={"item_code": a, "voucher_no": ("in", [pr1.name, pr3.name])}, pluck="name")
+	tc("MAP TC-A3", flt(b.moving_avg_price, 4) == 14.1667 and not rivs,
+		f"MAP {b.moving_avg_price}, RIVs {rivs}")
 
 	# --- A4 LCV coverage: 120 on hand covers the 100-unit receipt -> 1.0 ->
 	# all 200 to inventory (DR-32, client ruling 2026-08-18); PR SLEs untouched
@@ -600,8 +602,9 @@ def run_std(company, wh):
 	# quantity to the re-priced standard (STD-017, DR-66)
 	mirror = [x for x in mirror if x.reversal_of and not x.std_trans.endswith(" - Rev")]
 	# C1 rolled the machine: today's month is now PREV_OPEN_UNSETTLED, so the
-	# receipt is a Backdate Transaction (DR-64) and posted REC (BD) + companion
-	tc("STD TC-F1", mirror and mirror[0].std_trans in ("Rec", "REC (BD)")
+	# receipt is a Backdate Transaction (DR-64) and posted REC (BD) + companion -
+	# REC (BY) in December, when the month rolled open is next January
+	tc("STD TC-F1", mirror and mirror[0].std_trans == receipt_label(today, company)
 		and flt(mirror[0].total_sc) == -1000 and flt(mirror[0].total_ac) == -1200
 		and mirror[0].reversal_of, str(mirror))
 

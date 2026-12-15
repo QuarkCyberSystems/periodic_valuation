@@ -66,6 +66,10 @@ def post_via_std_kernel(controller, sl_entries):
 			_post_opening_std(controller, sle)
 		return
 
+	# the sort is stable and must stay so: within a warehouse it keeps core's
+	# order, which for a transfer's Cancellation is stock coming back (its
+	# source rows) before stock going out, so _block_negative_warehouse meets
+	# the document's net effect on the warehouse
 	entries = sorted(
 		sl_entries,
 		key=lambda s: (s.get("item_code"), s.get("warehouse") or "", str(s.get("posting_date"))),
@@ -117,14 +121,14 @@ def _post_entry(controller, sle, is_return):
 		value = r2(qty * sc)
 		companion = (trans, qty)
 	elif qty < 0 and not is_return:
-		_block_negative_stock(engine, -qty)
+		_block_negative_stock(engine, -qty, on=posting_date)
 		trans = "Issue (BY)" if (cross_month and cross_fy) else ("Issue (BD)" if cross_month else "Iss")
 		engine.post(trans=trans, posting_date=posting_date, qty=-qty, sc=sc,
 			source=source, cost_version=scv.name, offset_account=_asset_issue_account(controller, sle))
 		value = r2(qty * sc)
 		companion = (trans, -qty)
 	elif is_return and qty < 0:
-		_block_negative_stock(engine, -qty)
+		_block_negative_stock(engine, -qty, on=posting_date)
 		# purchase return (PR intent): stock leg at SC; AC = the returned row's
 		# actual rate (sle.incoming_rate is 0 for outgoing returns), so the
 		# PPV pool gives back the original variance (workbook PR row)
@@ -223,7 +227,7 @@ def _post_transfer_std(controller, out_sle, in_sle):
 		return
 
 	clearing = _transfer_clearing_account(company)
-	_block_negative_stock(eng_out, qty)
+	_block_negative_stock(eng_out, qty, on=posting_date)
 	scv_in = _transfer_standard(eng_in, in_wh, posting_date)
 	sc_in = flt(scv_in.standard_cost)
 	legs = (
@@ -422,7 +426,12 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# is held to the same negative-stock block as an issue (DR-10)
 	out_qty = sum(flt(r.qty_adj) for r in orig_rows)
 	if out_qty > 0:
-		_block_negative_stock(engine, out_qty)
+		if primaries and primaries[0].std_trans == "TR":
+			# a company-scope transfer does not change the scope's quantity:
+			# its cancellation takes stock out of the target WAREHOUSE
+			_block_negative_warehouse(engine, sle.get("warehouse"), out_qty, cd)
+		else:
+			_block_negative_stock(engine, out_qty, on=cd)
 
 	# 1. exact reversal. The movement posts on the cancellation's own date
 	# (STD-014; Apr-22 decision 8) at the ORIGINAL standard cost. The rows
@@ -433,7 +442,11 @@ def _post_cancellation_std(controller, engine, sle, period):
 	mirror = None
 	for r in primaries:
 		mirror = engine.reverse_event(r.name, source=source, posting_date=cd)
-	other_mirrors = [engine.reverse_event(r.name, source=source) for r in others]
+	# ...but a cancellation dated in a later month than the companion's takes
+	# the units out in its own month: the companion's month still holds them
+	# at the standard the companion brought them to
+	before = lambda r: (int(r.period_year), int(r.period_month)) < (cd.year, cd.month)
+	other_mirrors = [engine.reverse_event(r.name, source=source, posting_date=cd if before(r) else None) for r in others]
 	mirror = mirror or (other_mirrors[0] if other_mirrors else None)
 
 	qty = -sum(flt(r.qty_adj) for r in orig_rows)
@@ -479,73 +492,99 @@ def _post_cancellation_std(controller, engine, sle, period):
 
 	if primaries and primaries[0].std_trans in PREVIOUS_RETURN_FAMILY:
 		uncount_reversed_later(engine, primaries[0], primaries[0].qty_adj)
-	if qty and primaries and primaries[0].std_trans != "TR":
-		_revalue_returned_quantity(engine, controller, sle, source, primaries[0], qty, cd, mirror_period,
-			other_mirrors)
 	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company))
+	if qty and primaries and primaries[0].std_trans != "TR":
+		_revalue_returned_quantity(engine, sle, source, primaries[0], qty, cd, mirror_period)
 
 
-def _revalue_returned_quantity(engine, controller, sle, source, orig, qty, cd, mirror_period, other_mirrors):
+def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period):
 	"""Client ticket STD-017 (12/10/2026; DR-66): after the exact reversal at
-	the original standard cost, the quantity a cancellation moves ends at the
-	standard costs in force now, as a fresh posting would.
+	the original standard cost, the books stand where they would had the
+	document never been posted.
 
-	1. the standard of the original's month may have been corrected since
-	   (DR-57) or re-priced within the month: the correction revalued these
-	   units, so its share is reversed - an issue's consumption adjustment
-	   (REV out) against COGS Adjustment, a receipt's revaluation (REV In)
-	   against the Revaluation Reserve: qty x (that month's standard now -
-	   the original standard), dated the cancellation's date;
-	2. when the cancellation is dated in a later month than the original,
-	   the quantity is brought from the original month's standard to that
-	   month's (Revaluation Reserve);
-	3. when the cancellation is dated in the previous open period (a
-	   Backdate Transaction, DR-64), the current period's standard is reached
-	   by a bridge dated by the Revaluation Posting Date option (DR-59).
-	Steps 2 and 3 net off what the reversed companions of a backdated
-	original already gave back in the same month."""
-	from periodic_valuation.periodic_standard_cost.engine import backdate_entry_date, get_active_standard_cost
+	In the cancellation's month, and for a cancellation dated in the previous
+	open month (a Backdate Transaction, DR-64) then in the current one:
 
-	company, item, wh = engine.company, engine.item_code, engine.physical_warehouse
-	sc_orig = flt(orig.standard_cost)
-	sc_orig_now = flt(get_active_standard_cost(company, item, wh, getdate(orig.posting_date)).standard_cost)
-	sc_cd = flt(get_active_standard_cost(company, item, wh, cd).standard_cost)
+	1. the cost changes booked since charged an issued quantity to
+	   consumption (REV out, COGS Adjustment - or the target's transfer
+	   variance, DR-77): what each charged it is taken back from there;
+	2. what is still missing for this cancellation's stock effect, up to that
+	   month, to be quantity x the standard in force at the month's end goes to
+	   the Revaluation Reserve.
+
+	Step 2 is measured against what this cancellation has already posted - the
+	reversal, the reversed bridges and companions, a release switch's
+	give-back - so nothing is given back twice whichever of them it has. It
+	used to add up the standards' differences case by case, and each kind of
+	bridge it did not name came back twice or not at all."""
+	from periodic_valuation.shared.periods import get_period
+
+	company, today = engine.company, current_period_day(engine.company)
 	stock_uom = sle.get("stock_uom")
+	issue_family = bucket_of(orig.std_trans) == "issue"
+	# a transfer out-leg's share of a cost change went to its target's
+	# transfer variance (DR-77): it comes back from there
+	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
+	charged = _charged_to_consumption(engine, orig) if issue_family else {}
 
-	def returned_in(month_period):
-		return sum(flt(m.total_sc) for m in other_mirrors
-			if (getdate(m.posting_date).year, getdate(m.posting_date).month)
-			== (month_period.period_year, month_period.period_month))
-
-	def post(trans, day, amount, sc, ac, moved_to=None):
+	def post(trans, day, amount, to_target=None):
 		amount = r2(amount)
 		if not amount:
 			return
-		cost_version = get_active_standard_cost(company, item, wh, day).name
-		if moved_to:
-			post_moved_revaluation(engine, moved_to, trans=trans, posting_date=day, amount=amount, source=source,
-				sc=sc, ac=ac, cost_version=cost_version, ref=source[1])
+		version = get_active_standard_cost(company, engine.item_code, engine.physical_warehouse, day)
+		values = dict(trans=trans, posting_date=day, source=source, ref=source[1], sc=flt(version.standard_cost),
+			ac=flt(orig.standard_cost), cost_version=version.name)
+		if to_target:
+			post_moved_revaluation(engine, to_target, amount=amount, **values)
 		else:
-			engine.post(trans=trans, posting_date=day, source=source, ref=source[1], sc=sc, ac=ac,
-				t_sc_override=amount, cost_version=cost_version)
+			engine.post(t_sc_override=amount, **values)
 		book_revaluation(engine, day, amount, source, stock_uom=stock_uom)
 
-	issue_family = bucket_of(orig.std_trans) == "issue"
-	# a transfer out-leg's share of the correction went to its target's
-	# transfer variance (DR-77): it comes back from there
-	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
-	post("REV out Reverse" if issue_family else "Rev Reverse", cd, qty * (sc_orig_now - sc_orig), sc_orig_now, sc_orig,
-		moved_to=moved_to)
-	post("Rev Reverse", cd, qty * (sc_cd - sc_orig_now) - returned_in(mirror_period), sc_cd, sc_orig_now)
-
+	stages = [(mirror_period, cd, "Rev Reverse")]
 	if is_backdate_period(mirror_period):
-		today = current_period_day(company)
 		on = backdate_entry_date(company, today)
-		from periodic_valuation.shared.periods import get_period
-
 		current = get_period(company, on)
-		sc_now = flt(get_active_standard_cost(company, item, wh, on).standard_cost)
-		post("REC (BD) - Rev", on, qty * (sc_now - sc_cd) - (returned_in(current) if current else 0), sc_now, sc_cd)
+		if current:
+			stages.append((current, on, "REC (BD) - Rev"))
+	done = (0, 0)
+	for period, day, label in stages:
+		month = (int(period.period_year), int(period.period_month))
+		post("REV out Reverse", day, qty * sum(v for m, v in charged.items() if done < m <= month), to_target=moved_to)
+		# a month's standard is the one in force at its end; the current month's,
+		# the one in force today (a release switch changed it inside the month)
+		at = today if month == (today.year, today.month) else frappe.utils.get_last_day(f"{month[0]}-{month[1]:02d}-01")
+		standard = flt(get_active_standard_cost(company, engine.item_code, engine.physical_warehouse, at).standard_cost)
+		post(label, day, qty * standard - _stock_effect(engine, source, month))
+		done = month
+
+
+def _charged_to_consumption(engine, issue):
+	"""{(year, month): amount a unit} each cost change booked since charged the
+	units of `issue` to consumption for (its REV out row): the changes that
+	revalued a period the issue is in - its month for an MTD item, every month
+	of its fiscal year from its own on for a YTD item."""
+	own = (int(issue.period_year), int(issue.period_month))
+	changes = frappe.get_all("Inventory Valuation Event", filters={**engine._scope_filters(),
+		"source_doctype": "Item Standard Cost Version", "std_trans": ("in", ("Rev Beg", "REV In", "REV out")),
+		"is_cancelled": 0, "creation": (">", issue.creation)},
+		fields=["source_docname", "period_year", "period_month", "standard_cost", "actual_cost"])
+	charged = {}
+	for month, change in {((int(c.period_year), int(c.period_month)),
+			(c.source_docname, flt(c.standard_cost), flt(c.actual_cost))) for c in changes}:
+		if month == own or (engine.view == "YTD" and month[0] == own[0] and month > own):
+			charged[month] = charged.get(month, 0.0) + change[1] - change[2]
+	return charged
+
+
+def _stock_effect(engine, source, month):
+	"""What the document row `source` has posted to the scope's stock value, up
+	to and including `month`. A settlement's post-close correction is not the
+	row's own (StdEngine.post_close_delta)."""
+	return flt(sum(flt(e.total_sc) for e in frappe.get_all("Inventory Valuation Event", filters={
+		**engine._scope_filters(), "source_doctype": source[0], "source_docname": source[1],
+		"source_detail_name": source[2], "is_cancelled": 0, "std_trans": ("!=", "Sett - Delta")},
+		fields=["total_sc", "period_year", "period_month"])
+		if (int(e.period_year), int(e.period_month)) <= month), 2)
 
 
 def _stamp_standard_cost(scope, ipb_name, period):
@@ -760,16 +799,19 @@ def bridge_cancelled_before_switch(engine, originals, source, today):
 	"""Cancellation counterpart of _bridge_release_switch: the reversal goes
 	out at the original cost, but when the original movement was on the books
 	at a release switch since then, that release revalued it - give the
-	revaluation back with the movement (qty x (current - original cost)).
-	A document that carried its own bridge or backdate companion reverses
-	that row instead, so nothing more is posted for it."""
-	if any(r.std_trans == "Rev Rel" or r.std_trans.endswith(" - Rev") for r in originals):
-		return
+	revaluation back with the movement (qty x (current - original cost), less
+	what its backdate companion had already bridged) as a row of that release,
+	so its settlement shares the rest. A late entry carried its own bridge,
+	which is reversed instead."""
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
-	if not current.switch_on_release:
+	if not current.switch_on_release or any(r.std_trans == "Rev Rel" for r in originals):
 		return
-	moved = [r for r in originals if flt(r.qty_adj) and r.creation < switched_at(current.name)]
-	amount = r2(sum(-flt(r.qty_adj) * (flt(current.standard_cost) - flt(r.standard_cost)) for r in moved))
+	switched = switched_at(current.name)
+	moved = [r for r in originals if flt(r.qty_adj) and r.creation < switched]
+	if not moved:
+		return
+	bridged = sum(flt(r.total_sc) for r in originals if r.std_trans.endswith(" - Rev"))
+	amount = r2(bridged - sum(flt(r.qty_adj) * (flt(current.standard_cost) - flt(r.standard_cost)) for r in moved))
 	if not amount:
 		return
 	engine.post(trans="Rev Rel", posting_date=today, source=source, ref=source[1],
@@ -824,27 +866,76 @@ def book_revaluation(engine, day, amount, source, standard_cost=None, stock_uom=
 		posting_date=day, value_delta=amount, stock_uom=stock_uom)
 
 
-def _block_negative_stock(engine, qty_out):
+def _block_negative_stock(engine, qty_out, on=None):
 	"""DR-10 / STD design premise #7: a standard-cost posting may not take the
 	scope's quantity below zero while Block Negative Stock is on - every
 	posting that takes quantity out, not issues only (client ticket
 	TSK-2026-01151, 24/11/2026: MH S51 returned 100 to the supplier with 50
 	on hand and went to -50; settlement splits by closing / input quantity,
 	which a negative closing makes meaningless)."""
-	block_setting = get_std_setting(engine.company, "block_negative_stock_std")
-	if flt(1 if block_setting is None else block_setting):
-		_assert_stock_available(engine, qty_out)
+	if _negative_stock_blocked(engine.company):
+		_assert_stock_available(engine, qty_out, on=on)
 
 
-def _assert_stock_available(engine, qty_needed):
-	from periodic_valuation.periodic_standard_cost.engine import flt as _flt
+def _negative_stock_blocked(company):
+	block_setting = get_std_setting(company, "block_negative_stock_std")
+	return bool(flt(1 if block_setting is None else block_setting))
 
+
+def _block_negative_warehouse(engine, warehouse, qty_out, on):
+	"""Cancelling a company-scope transfer gives the moved quantity back out
+	of the target warehouse. With Block Negative Stock on, it is refused when
+	that would leave the warehouse below zero at the end of the month it is
+	dated in or of any later month holding movements (Vivek, 15/12/2026).
+
+	The scope's own closing cannot answer this: the transfer never changed
+	it. Asked with it, the two legs were reversed in warehouse-name order and
+	the same cancellation was refused in one direction and posted in the
+	other, leaving the target at -6. Only the cancellation is held to the
+	warehouse; a company-scope issue or transfer is still held to the scope."""
+	if not _negative_stock_blocked(engine.company):
+		return
+	moved = {(int(r.y), int(r.m)): flt(r.qty) for r in frappe.db.sql("""SELECT YEAR(posting_date) AS y,
+			MONTH(posting_date) AS m, SUM(actual_qty) AS qty FROM `tabStock Ledger Entry`
+		WHERE company = %s AND item_code = %s AND warehouse = %s AND is_cancelled = 0
+		GROUP BY YEAR(posting_date), MONTH(posting_date)""", (engine.company, engine.item_code, warehouse), as_dict=True)}
+	dated = (getdate(on).year, getdate(on).month)
+	for y, m in [dated] + sorted(p for p in moved if p > dated):
+		held = flt(sum(q for p, q in moved.items() if p <= (y, m)), 6)
+		if flt(held - qty_out, 6) < 0:
+			frappe.throw(
+				_("{0} holds {1} of {2} at the end of {3}-{4:02d}, less than the {5} this transfer moved in, so "
+					"cancelling it would leave the warehouse below zero: negative stock is blocked for Periodic "
+					"Standard Cost items. Bring the stock back to that warehouse first.").format(
+					warehouse, frappe.bold(held), engine.item_code, y, m, frappe.bold(flt(qty_out))),
+				title=_("Negative Stock Blocked"),
+			)
+
+
+def _assert_stock_available(engine, qty_needed, on=None):
+	"""DR-10: the outflow is blocked if it would take any month's closing
+	quantity below zero - the month it is dated in and every later month
+	that already holds movements, since it lowers each of their closings
+	(a backdated return or issue can empty an earlier month even while the
+	latest month has stock: design-conformance R054). Without a date, the
+	latest month's closing, as before."""
 	periods = engine._periods_present()
-	on_hand = 0.0
-	if periods:
-		y, m = periods[-1]
-		on_hand = engine.end_qty_mtd(y, m)
-	if on_hand - qty_needed < 0:
+	if on is None:
+		months = periods[-1:]
+	else:
+		dated = (getdate(on).year, getdate(on).month)
+		months = [dated] + [p for p in periods if p > dated]
+	for y, m in months:
+		if engine.end_qty_mtd(y, m) - qty_needed < 0:
+			frappe.throw(
+				_("Insufficient stock for {0} in {1}-{2:02d}: negative stock is blocked for Periodic Standard Cost "
+					"items, and this posting would take that month's closing quantity below zero. Date it in a month "
+					"whose stock covers it, or post the missing receipt first.").format(
+					engine.item_code, y, m
+				),
+				title=_("Negative Stock Blocked"),
+			)
+	if not months and qty_needed > 0:
 		frappe.throw(
 			_("Insufficient stock for {0}: negative stock is blocked for Periodic Standard Cost items.").format(
 				engine.item_code

@@ -57,11 +57,12 @@ class StockCount(Document):
 
 		from periodic_valuation.periodic_moving_average.kernel import post_value_event
 
+		std_rows = []
 		for row in self.items:
 			if not flt(row.quantity_difference):
 				continue
 			if get_valuation_method(row.item_code, self.company) == "Periodic Standard Cost":
-				self.post_std_count(row)
+				std_rows.append(row)
 				continue
 			account = row.variance_account or get_offset_account(
 				self.company, row.item_code, row.warehouse, "count_diff"
@@ -93,6 +94,11 @@ class StockCount(Document):
 				movement_type="count_gain" if flt(row.quantity_difference) > 0 else "count_loss",
 				offset_account=account,
 			)
+		# rows that raise the quantity first: the negative-stock block then sees
+		# the count's whole effect on an item, not the order its rows were typed
+		# in (a count correcting one warehouse up and another down)
+		for row in sorted(std_rows, key=lambda r: flt(r.quantity_difference) < 0):
+			self.post_std_count(row)
 
 	def before_cancel(self):
 		frappe.throw(
@@ -111,6 +117,12 @@ class StockCount(Document):
 		engine = StdEngine(self.company, row.item_code, row.warehouse)
 		scv = get_active_standard_cost(self.company, row.item_code, row.warehouse, self.posting_date)
 		qty = abs(flt(row.quantity_difference))
+		if flt(row.quantity_difference) < 0:
+			# a count that lowers the quantity is an outflow like any other (DR-10, D-121): it may not take the
+			# month it is dated in, or a later one, below zero
+			from periodic_valuation.periodic_standard_cost.kernel import _block_negative_stock
+
+			_block_negative_stock(engine, qty, on=self.posting_date)
 		engine.post(
 			trans="SC+" if flt(row.quantity_difference) > 0 else "SC-",
 			posting_date=self.posting_date, qty=qty, sc=flt(scv.standard_cost),

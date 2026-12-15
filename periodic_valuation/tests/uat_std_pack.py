@@ -27,6 +27,8 @@ commit=True; the TC -> document index is printed between INDEX markers.
 import frappe
 from frappe.utils import add_days, flt, get_first_day, getdate, nowdate
 
+from periodic_valuation.tests.clock import steady
+
 COMPANY = "STD UAT Co"
 ABBR = "SUC"
 SUPPLIER = "STD UAT Supplier"
@@ -127,6 +129,32 @@ def make_period(year, month, status):
 	doc.insert(ignore_permissions=True)
 	frappe.db.set_value("Inventory Period", doc.name, "status", status, update_modified=False)
 	return doc.name
+
+
+def freeze_open_periods():
+	"""Freeze every open month of the company inside the calling suite's
+	savepoint, before it opens its own: a suite that committed its periods
+	(this pack's run) leaves a later month OPEN, and the OPEN month is what
+	the kernel reads as the current period."""
+	for name in frappe.get_all("Inventory Period", filters={"company": COMPANY,
+			"status": ("in", ("OPEN", "PREV_OPEN_UNSETTLED"))}, pluck="name"):
+		frappe.db.set_value("Inventory Period", name, "status", "SETTLED_FROZEN", update_modified=False)
+
+
+def receipt_label(day, company=None):
+	"""The label a receipt dated `day` must post with in the period machine's
+	present state (DR-09, DR-64): plain Rec in the OPEN month; in a previous
+	open month, REC (BD), or REC (BY) when the OPEN month is in the next year.
+	A suite that has rolled the machine past today's month gets (BD) from
+	January to November and (BY) in December, when the OPEN month is January."""
+	from frappe.utils import getdate
+
+	from periodic_valuation.shared.periods import current_period_day, get_period
+
+	company, day = company or COMPANY, getdate(day)
+	if get_period(company, day).status != "PREV_OPEN_UNSETTLED":
+		return "Rec"
+	return "REC (BD)" if current_period_day(company).year == day.year else "REC (BY)"
 
 
 def open_month_after(d, company=None):
@@ -279,6 +307,23 @@ def ipb(item, year, month):
 	return rows[0] if rows else None
 
 
+def stock_position(item):
+	"""(quantity, stock-ledger value, stock GL, standard in force) of an item
+	now, over the company: whatever was posted, a standard-cost item's value
+	in both ledgers is its quantity at the standard in force."""
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine, get_active_standard_cost
+	from periodic_valuation.shared.periods import current_period_day
+
+	qty, value = frappe.db.sql("""SELECT COALESCE(SUM(actual_qty), 0), COALESCE(SUM(stock_value_difference), 0)
+		FROM `tabStock Ledger Entry` WHERE company = %s AND item_code = %s AND is_cancelled = 0""", (COMPANY, item))[0]
+	gl = frappe.db.sql("""SELECT COALESCE(SUM(g.debit - g.credit), 0) FROM `tabGL Entry` g
+		JOIN `tabInventory Valuation Event` e ON e.name = g.valuation_event_id
+		WHERE e.company = %s AND e.item_code = %s AND g.account = %s AND g.is_cancelled = 0""",
+		(COMPANY, item, StdEngine(COMPANY, item).accounts().stock))[0][0]
+	sc = get_active_standard_cost(COMPANY, item, None, current_period_day(COMPANY)).standard_cost
+	return flt(qty), flt(value, 2), flt(gl, 2), flt(sc)
+
+
 def sett(item, year, month):
 	rows = frappe.get_all("Inventory Period Settlement", filters={"company": COMPANY,
 		"item_code": item, "period_year": year, "period_month": month, "cancelled": 0},
@@ -297,6 +342,7 @@ def fmt(d):
 
 
 # ===================================================================== main
+@steady(same_year=True)
 def run(commit=False):
 	today = getdate(nowdate())
 	prev = add_days(get_first_day(today), -1)
@@ -324,8 +370,13 @@ def run(commit=False):
 	# ---- current-month activity
 	basic_postings(wh, a, cy, cm)
 	settlement_setups(wh, cy, cm)
-	migration_and_governance(wh, wh2, a, cy, cm)
+	pr32 = migration_and_governance(wh, wh2, a, cy, cm)
 	reversal_and_edges(wh, a, cy, cm)
+
+	# ---- Open Next Period: the current month becomes previous-open, so it
+	# can be settled (DR-69: a month is settled once the next is open)
+	open_month_after(today)
+	view_change(pr32, cy, cm)
 
 	# ---- current month-end run + settlement assertions
 	run2 = settlement_run(cy, cm)
@@ -348,6 +399,8 @@ def run(commit=False):
 	else:
 		frappe.db.rollback()
 		print("ROLLED BACK")
+	if failed:
+		raise Exception(f"{len(failed)} STD UAT pack checks failed: " + "; ".join(x[0] for x in failed))
 
 
 # ---------------------------------------------------------------- sections
@@ -639,24 +692,25 @@ def assert_current_month_settlements(a, cy, cm, run2):
 
 
 def migration_and_governance(wh, wh2, a, cy, cm):
-	# TC29 transfer refused
+	# TC29 (plan T1, same standard across warehouses): a pure inventory move, no
+	# variance. Transfers were refused in v1; built for client ticket
+	# TSK-2026-01165 point 4 (01/12/2026)
 	scv_release("UAT-STD-TC29", cy, cm, 10)
 	pr = make_pr("UAT-STD-TC29", wh, 20, 10)
-	msg = ""
-	try:
-		se = frappe.get_doc({"doctype": "Stock Entry", "company": COMPANY,
-			"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
-			"items": [{"item_code": "UAT-STD-TC29", "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
-				"transfer_qty": 5, "uom": frappe.db.get_value("Item", "UAT-STD-TC29", "stock_uom"),
-				"conversion_factor": 1}]})
-		se.insert(ignore_permissions=True)
-		se.submit()
-		check(29, "warehouse transfer refused for STD items", False, "submitted")
-	except frappe.ValidationError as e:
-		msg = frappe.utils.strip_html(str(e))
-		check(29, "warehouse transfer refused for STD items", "not supported" in msg.lower(), msg[:120])
-	idx(29, "Material Transfer attempt (refused by design in v1)", [("Purchase Receipt", pr.name)],
-		"clear refusal message", msg[:100])
+	se = frappe.get_doc({"doctype": "Stock Entry", "company": COMPANY,
+		"stock_entry_type": "Material Transfer", "posting_date": nowdate(),
+		"items": [{"item_code": "UAT-STD-TC29", "qty": 5, "s_warehouse": wh, "t_warehouse": wh2,
+			"transfer_qty": 5, "uom": frappe.db.get_value("Item", "UAT-STD-TC29", "stock_uom"),
+			"conversion_factor": 1}]})
+	se.insert(ignore_permissions=True)
+	se.submit()
+	ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": se.name},
+		fields=["std_trans", "qty_adj", "in_flag", "out_flag", "ppv_without_sett", "rev_flag"])
+	check(29, "a transfer between warehouses of one standard is a pure inventory move, no variance",
+		sorted((e.std_trans, flt(e.qty_adj)) for e in ev) == [("TR", -5), ("TR", 5)]
+		and not any(e.in_flag or e.out_flag or e.ppv_without_sett or e.rev_flag for e in ev), str(ev))
+	idx(29, "Material Transfer of 5 between two warehouses", [("Purchase Receipt", pr.name), ("Stock Entry", se.name)],
+		"TR -5 / +5, no variance event", ", ".join(f"{e.std_trans} {flt(e.qty_adj):+g}" for e in ev))
 
 	# TC31 opening via Stock Reconciliation -> Beg
 	scv_release("UAT-STD-TC31", cy, cm, 12)
@@ -675,9 +729,16 @@ def migration_and_governance(wh, wh2, a, cy, cm):
 	idx(31, "Go-live opening 100 @ legacy 15 against SC 12", [("Stock Reconciliation", sr.name)],
 		"Beg: Inv 1200 / PPV 300 / FY Carry -1500", fmt(g))
 
-	# TC32 ISVC MTD -> YTD with pending variance
+	# TC32 pending variance in the current month; the view change itself is
+	# submitted once the next month is open (view_change)
 	scv_release("UAT-STD-TC32", cy, cm, 10)
-	pr32 = make_pr("UAT-STD-TC32", wh, 10, 11)
+	return make_pr("UAT-STD-TC32", wh, 10, 11).name
+
+
+def view_change(pr32, cy, cm):
+	"""TC32: ISVC MTD -> YTD with the pending variance of the month just
+	made previous-open. The view change settles that month under the old
+	view first; it refuses while the item has movements in the OPEN month."""
 	isvc = frappe.get_doc({"doctype": "Item Settlement View Change", "company": COMPANY,
 		"item_code": "UAT-STD-TC32", "to_view": "YTD", "reason": "UAT pack TC32"})
 	isvc.insert(ignore_permissions=True)
@@ -693,7 +754,7 @@ def migration_and_governance(wh, wh2, a, cy, cm):
 	check(32, "flip posted: pending variance settled under MTD first, item now YTD",
 		frappe.db.get_value("Item", "UAT-STD-TC32", "settlement_view") == "YTD"
 		and s and s.settlement_view == "MTD" and flt(s.es_var, 2) == 10, str(s))
-	idx(32, "Settlement view change MTD -> YTD", [("Purchase Receipt", pr32.name),
+	idx(32, "Settlement view change MTD -> YTD", [("Purchase Receipt", pr32),
 		("Item Settlement View Change", isvc.name)] + ([("Inventory Period Settlement", s.name)] if s else []),
 		"SoD enforced; forced MTD settle es 10; Item.settlement_view = YTD",
 		f"item {frappe.db.get_value('Item', 'UAT-STD-TC32', 'settlement_view')}, settle {s and s.es_var}")
