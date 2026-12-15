@@ -31,7 +31,9 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
  15  the lock of check 1 on every other record that decides an inventory account
      (design-conformance R056): the Item Default of an Item Group and of a Brand,
      and the per-warehouse tables of an Item and of an Item Group. Each is saved
-     as a user saves it, so the hook is tested with the rule
+     as a user saves it, so the hook is tested with the rule. A stocked item
+     cannot move to an Item Group or Brand with another inventory account either;
+     to one with the same account it can
  16  Item Settlement View Change settles what it can and refuses an item with
      movements in the OPEN month (design-conformance R059); the previous
      settlement's carry there is not a movement
@@ -431,8 +433,46 @@ def _account_tables(wh):
 			msg = _attempt(lambda: save(second))
 			check(f"15: {what} can change once the stock is out",
 				not msg and get_inventory_account(pack.COMPANY, item, wh) == second, msg)
+
+		# the item moved to another Item Group or Brand, instead of the record changed
+		for n, (doctype, table, field) in enumerate((("Item Group", "item_group_defaults", "item_group"),
+				("Brand", "brand_defaults", "brand")), start=1):
+			item, names = pack.std_item(f"_DR69-REGROUP-{n}"), {}
+			plain = frappe.get_doc({"doctype": "Item Group", "item_group_name": f"_DR69 Plain Group {n}", "is_group": 0,
+				"parent_item_group": root_group}).insert(ignore_permissions=True)
+			frappe.db.set_value("Item", item, "item_group", plain.name)   # no account of its own: the record under test decides
+			for key, account in (("now", first), ("same", first), ("other", second)):
+				names[key] = f"_DR69 {doctype} {key}"
+				frappe.get_doc({"doctype": doctype, table: [{"company": pack.COMPANY, "default_inventory_account": account,
+					"default_warehouse": wh}], **({"item_group_name": names[key], "is_group": 0,
+					"parent_item_group": root_group} if doctype == "Item Group" else {"brand": names[key]})}).insert(
+					ignore_permissions=True)
+
+			def move(key):
+				doc = frappe.get_doc("Item", item)
+				doc.set(field, names[key])
+				doc.save(ignore_permissions=True)
+
+			move("now")
+			today = getdate(nowdate())
+			pack.scv_release(item, today.year, today.month, 10)
+			pack.make_pr(item, wh, 5, 10)
+			msg = _refusal(lambda: move("other"))
+			check(f"15: a stocked item cannot move to {_article(doctype)} with another inventory account",
+				"cannot change" in msg and item in msg, msg)
+			msg = _attempt(lambda: move("same"))
+			check(f"15: ...it can move to one with the same account ({doctype})", not msg, msg)
+			issue = pack.make_dn(item, wh, 5)
+			check(f"15: ...and its stock leaves the account it was on ({doctype})",
+				pack.gl_net(voucher_no=issue.name).get(first) == -50.0, pack.gl_net(voucher_no=issue.name))
+			msg = _attempt(lambda: move("other"))
+			check(f"15: ...and, with the stock out, to the other one ({doctype})", not msg, msg)
 	finally:
 		frappe.db.rollback(save_point="dr69_account_tables")
+
+
+def _article(doctype):
+	return "an Item Group" if doctype == "Item Group" else "a Brand"
 
 
 def _view_change(wh, today, prev):
