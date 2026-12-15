@@ -76,12 +76,13 @@ def cancel(doctype, name, posting_date=None):
 	return cx
 
 
-def revalue(item, wh, posting_date, value_delta, account):
-	"""An MR21 revaluation posted as Stock Revaluation posts it on submit. Not
-	through the document: it works its amount out on the latest period's
-	balance, so it cannot state a previous period's."""
-	return post_value_event(COMPANY, item, wh, source=("Item", item, None), posting_date=posting_date,
-		reason="revaluation", value_delta=value_delta, offset_account=account)
+def revalue(item, wh, posting_date, new_rate, account):
+	"""An MR21 Stock Revaluation to `new_rate`, dated `posting_date`."""
+	doc = frappe.get_doc({"doctype": "Stock Revaluation", "company": COMPANY, "posting_date": posting_date,
+		"items": [{"item_code": item, "warehouse": wh, "new_valuation_rate": new_rate, "revaluation_account": account}]})
+	doc.insert(ignore_permissions=True)
+	doc.submit()
+	return doc
 
 
 def carry_events(source_docname):
@@ -282,9 +283,12 @@ def _run():
 	m = make_item("_CA-M")
 	make_pr(m, wh, 100, 10, posting_date=d5)                  # prior 100 / 1,000
 	make_dn(m, wh, 120)                                       # current -20 / -200, frozen 10
-	revalue(m, wh, d7, 100 * (8.5 - 10), reval_acct)          # -150
+	rv = revalue(m, wh, d7, 8.5, reval_acct)                  # 100 x (8.5 - 10) = -150
 	p, c = state(m)
-	ev = carry_events(m)
+	ev = carry_events(rv.name)
+	check("M: the document reads the prior period's balance - 100 at 10, difference -150 - not the current -20",
+		(flt(rv.items[0].current_qty), flt(rv.items[0].current_valuation_rate), flt(rv.items[0].difference_amount))
+		== (100, 10, -150), rv.items[0].as_dict())
 	check("M: the prior period takes the -150 (1,000 -> 850); the current keeps -20 / -200 at frozen MAP 10",
 		flt(p.closing_value, 2) == 850 and flt(c.closing_qty) == -20 and flt(c.closing_value, 2) == -200
 		and flt(c.frozen_map, 4) == 10, f"{p.closing_value} {c.closing_qty}/{c.closing_value}/{c.frozen_map}")
@@ -298,12 +302,12 @@ def _run():
 	m0 = make_item("_CA-M0")
 	make_pr(m0, wh, 100, 20, posting_date=d5)                 # prior 100 / 2,000
 	make_dn(m0, wh, 80)                                       # current 20 / 400
-	revalue(m0, wh, d7, 100 * (13 - 20), reval_acct)          # -700
+	rv = revalue(m0, wh, d7, 13, reval_acct)                  # 100 x (13 - 20) = -700
 	p, c = state(m0)
 	check("M0: prior 1,300; current lands on zero (400 - 700 + 300), the part below zero, -300, to revaluation",
 		flt(p.closing_value, 2) == 1300 and flt(c.closing_value, 2) == 0 and flt(c.closing_qty) == 20
-		and [flt(e.value_delta, 2) for e in carry_events(m0)] == [300] and gl_net(m0, reval_acct, cur) == -300,
-		f"{p.closing_value} {c.closing_qty}/{c.closing_value} {carry_events(m0)}")
+		and [flt(e.value_delta, 2) for e in carry_events(rv.name)] == [300] and gl_net(m0, reval_acct, cur) == -300,
+		f"{p.closing_value} {c.closing_qty}/{c.closing_value} {carry_events(rv.name)}")
 	consistent("M0", m0)
 
 	# ---- R: cancellations restore exactly -------------------------------------
