@@ -16,6 +16,10 @@ the day it runs on.
   4  a December warehouse transfer entered in January: each leg's bridge is the
      cross-year one against the Reserve; the source's does not go to the
      target's transfer variance, as a same-year one does
+  5  a December issue entered in January and returned in January: its bridge
+     was charged to the Reserve, so it comes back from there and not from COGS
+     Adjustment; with both units back the issue has left nothing, and January
+     settles the item as it settles one that was never issued
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -101,6 +105,7 @@ def _run(now):
 	dec, jan = getdate(f"{now.year - 1}-12-01"), getdate(f"{now.year}-01-01")
 	if not frappe.db.exists("Fiscal Year", {"year_start_date": ("<=", dec), "year_end_date": (">=", dec)}):
 		raise Exception(f"this suite needs a fiscal year covering {dec}")
+	items = []
 	on_dec = lambda day: str(getdate(f"{dec.year}-12-{day:02d}"))
 	frappe.db.savepoint("std_year_crossing")
 	try:
@@ -184,6 +189,36 @@ def _run(now):
 			gl == {accounts.stock: -20, accounts.reserve: 20} and _net(t, clearing) == 0, (gl, _net(t, clearing)))
 		check("4: January closes 40 at 12 in the source and 10 at 24 in the target",
 			(_closing(t, jan, wh), _closing(t, jan, wh2)) == ((40, 480), (10, 240)), (_closing(t, jan, wh), _closing(t, jan, wh2)))
+
+		# ---- 5: the return of an issue entered across the year end -------------------------------
+		for view in ("MTD", "YTD"):
+			b, twin = (pack.std_item(f"_STD-YEAR-{kind}-{view}", view=view) for kind in ("BY", "TWIN"))
+			for x in (b, twin):
+				_cost(x, dec, 120)
+				pack.make_pr(x, wh, 10, 120, posting_date=on_dec(5))
+				_cost(x, jan, 150)
+			accounts = StdEngine(pack.COMPANY, b).accounts()
+			before = {x: _net(b, x) for x in (accounts.stock, accounts.cogs, accounts.cogs_adj, accounts.reserve)}
+			dn = pack.make_dn(b, wh, 2, posting_date=on_dec(20))
+			bridge = [(e.std_trans, flt(e.total_sc)) for e in _events(dn.name)]
+			ret = _return(dn, 2, f"{now.year}-01-10")
+			sr = [(e.std_trans, flt(e.total_sc), flt(e.total_ac)) for e in _events(ret.name)]
+			check(f"5: {view} - Issue (BY) -240 with a bridge of -60; returned at 300 in stock, a cost of 240",
+				bridge == [("Issue (BY)", -240.0), ("Issue (BY) - Rev", -60.0)] and sr == [("SR - Future", 300.0, 240.0)],
+				(bridge, sr))
+			after = {x: _net(b, x) for x in before}
+			check(f"5: {view} - every account is back where it was before the issue", after == before, (before, after))
+			for x in (b, twin):
+				StdEngine(pack.COMPANY, x).close_period(year=dec.year, month=12, sc=120, source=("Inventory Period", december))
+			items.append((view, b, twin))
+		pack.open_month_after(jan)
+		for view, *pair in items:
+			settled = []
+			for x in pair:
+				sett = StdEngine(pack.COMPANY, x).close_period(year=jan.year, month=1, sc=150,
+					source=("Inventory Period", december))
+				settled.append(tuple(flt(sett.get(f)) for f in ("variance", "es_var", "out_var")))
+			check(f"5: {view} - January settles it as an item that was never issued", settled[0] == settled[1], settled)
 	finally:
 		frappe.db.rollback(save_point="std_year_crossing")
 

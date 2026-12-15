@@ -81,17 +81,23 @@ def referenced_issue(controller, sle, engine):
 # ------------------------------------------------------------- the cost
 def historical_unit_cost(engine, orig):
 	"""What one unit of the original issue cost, as booked now: its standard on
-	its own date (corrections of that period included), its backdate bridge
-	(an Issue (BD)/(BY) - Rev row of the same document row), and once its
-	period is settled the consumption variance per unit. Returns (total, the
-	part at the standard the issue posted at)."""
+	its own date (corrections of that period included), its backdate bridge and
+	once its period is settled the consumption variance per unit. Returns
+	(total, the part at the standard the issue posted at).
+
+	The bridge is the Issue (BD) - Rev row of the same document row, whatever
+	the issue's own label: one entered into a reopened month posts plain Iss
+	with that bridge (DR-76). An issue entered across the year end is bridged
+	by Issue (BY) - Rev against the Revaluation Reserve, not as expense, so it
+	is no part of the cost: the return gives it back through its Reserve leg,
+	the account that carried it."""
 	sc_posted = flt(orig.standard_cost)
 	sc_now = flt(get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse,
 		getdate(orig.posting_date)).standard_cost) or sc_posted
 	qty = abs(flt(orig.qty_adj)) or 1.0
 	bridge = sum(-flt(b.total_sc) for b in frappe.get_all("Inventory Valuation Event", filters={
 		**engine._scope_filters(), "source_docname": orig.source_docname, "source_detail_name": orig.source_detail_name,
-		"std_trans": f"{orig.std_trans} - Rev", "reversal_of": ("is", "not set")}, fields=["total_sc"])) / qty
+		"std_trans": "Issue (BD) - Rev", "reversal_of": ("is", "not set")}, fields=["total_sc"])) / qty
 	return r2(sc_now + bridge + _consumption_variance_per_unit(engine, orig)), sc_posted
 
 

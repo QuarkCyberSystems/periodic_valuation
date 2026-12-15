@@ -33,8 +33,10 @@ current month as her October:
   12 DR-74: an issue entered late (Issue (BD)) cost its standard plus its
      bridge; its return reverses each against the account that carried it,
      COGS and COGS Adjustment
+  13 DR-74 with DR-76: an issue entered into a reopened month posts plain Iss,
+     and its bridge is part of its cost all the same
 
-After 10 to 12 the item's value in the stock ledger and the GL is its
+After 10 to 13 the item's value in the stock ledger and the GL is its
 quantity at the standard in force.
 
 Savepoint-rolled-back; run on the throwaway site.
@@ -384,5 +386,27 @@ def _rest(today, cur, prev, wh, a, setup):
 			frappe.db.rollback(save_point="ppr")
 		else:
 			print("SKIP 12: the previous month is in the prior fiscal year, where a late issue is an Issue (BY)")
+
+		# ---- 13: the return of a late issue into a reopened month --------------------------------
+		if prev.year == cur.year:
+			from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
+			pp, _cp = setup()
+			it = pack.std_item("_PPR-REOPENED")
+			pack.scv_release(it, prev.year, prev.month, 120)
+			pack.make_pr(it, wh, 10, 120, posting_date=str(prev))
+			pack.scv_release(it, cur.year, cur.month, 150)
+			sett = StdEngine(pack.COMPANY, it).close_period(year=prev.year, month=prev.month, sc=120,
+				source=("Inventory Period", pp))
+			frappe.get_doc("Inventory Period Settlement", sett.name).reverse()
+			dn = pack.make_dn(it, wh, 2, posting_date=str(add_days(prev, 4)))     # plain Iss, bridged all the same
+			check("13: setup - a late issue into the reopened month posts plain Iss 240 and a bridge of 60 to COGS Adjustment",
+				_gl(dn.name, a) == {"stock": -300, "cogs": 240, "cogs_adj": 60} and not _events(it, "Issue (BD)"),
+				_gl(dn.name, a))
+			ret = _return(dn, 1, today)
+			check("13: returning 1 of the 2 credits COGS 120 and COGS Adjustment 30, what it was charged",
+				_gl(ret.name, a) == {"stock": 150, "cogs": -120, "cogs_adj": -30}, _gl(ret.name, a))
+			_at_standard("13", it, 9, 150)
+			frappe.db.rollback(save_point="ppr")
 	finally:
 		frappe.db.rollback(save_point="ppr")
