@@ -223,7 +223,7 @@ def _post_transfer_std(controller, out_sle, in_sle):
 		return
 
 	clearing = _transfer_clearing_account(company)
-	_block_negative_stock(eng_out, qty)
+	_block_negative_stock(eng_out, qty, on=posting_date)
 	scv_in = _transfer_standard(eng_in, in_wh, posting_date)
 	sc_in = flt(scv_in.standard_cost)
 	legs = (

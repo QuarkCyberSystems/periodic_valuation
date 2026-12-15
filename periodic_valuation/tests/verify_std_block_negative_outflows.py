@@ -22,6 +22,10 @@ standard-cost block can refuse.
      sales return, dated in a previous month that closes at 0 is refused
   8  a Stock Count that lowers the quantity is held too (M-1): a count dated in
      the previous month that would leave the open month negative is refused
+  9  a warehouse-scope transfer is an outflow of its source: dated in the
+     previous month, in which the source closes at 0, it is refused, naming
+     that month, though the open month holds 50; dated in the open month it
+     posts
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -106,7 +110,7 @@ def _run():
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
 
 	cur = get_first_day(getdate(nowdate()))
-	wh, _ = pack.ensure_company()
+	wh, wh2 = pack.ensure_company()
 	frappe.db.commit()
 	frappe.db.savepoint("std_block_negative")
 	try:
@@ -223,5 +227,36 @@ def _run():
 		msg = _refusal(submit_count)
 		check("8: a count of 0 dated in the previous month, which would leave the open month at -8, is refused",
 			BLOCKED in msg and open_month in msg, msg)
+
+		# ---- 9: a warehouse transfer (warehouse scope) ----------------------------------
+		tr = pack.std_item("_STD-BLOCK-NEG-TRANSFER")
+		frappe.db.set_value("Item", tr, "valuation_includes_warehouse", 1)
+		frappe.db.set_value("Periodic Standard Cost Settings", settings, "transfer_clearing_account",
+			pack.make_acc("STD Transfer Clearing", "Asset"))
+		for w in (wh, wh2):
+			scv = frappe.get_doc({"doctype": "Item Standard Cost Version", "company": pack.COMPANY, "item_code": tr,
+				"warehouse": w, "valid_from_year": prev.year, "valid_from_month": prev.month, "standard_cost": 10,
+				"source_type": "MANUAL_OVERRIDE"}).insert(ignore_permissions=True)
+			pack.release_or_pend(scv)
+		pack.make_pr(tr, wh, 10, 12, posting_date=on_prev)
+		pack.make_dn(tr, wh, 10, posting_date=str(add_days(prev, 5)))
+		pack.make_pr(tr, wh, 50, 12)
+		et = StdEngine(pack.COMPANY, tr, wh)
+		check("9: setup - the source closes the previous month at 0, the open month at 50",
+			flt(et.end_qty_mtd(prev.year, prev.month)) == 0 and flt(et.end_qty_mtd(cur.year, cur.month)) == 50,
+			(et.end_qty_mtd(prev.year, prev.month), et.end_qty_mtd(cur.year, cur.month)))
+
+		def transfer(day):
+			se = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Transfer",
+				"company": pack.COMPANY, "posting_date": day, "set_posting_time": 1,
+				"items": [{"item_code": tr, "qty": 5, "s_warehouse": wh, "t_warehouse": wh2}]})
+			se.insert(ignore_permissions=True)
+			se.submit()
+
+		msg = _refusal(lambda: transfer(str(add_days(prev, 6))))
+		check("9: a transfer of 5 dated in the previous month (source closing 0) is refused, naming it",
+			BLOCKED in msg and month in msg, msg)
+		msg = _refusal(lambda: transfer(nowdate()))
+		check("9: a transfer of 5 dated in the open month (50 at the source) posts", not msg, msg)
 	finally:
 		frappe.db.rollback(save_point="std_block_negative")
