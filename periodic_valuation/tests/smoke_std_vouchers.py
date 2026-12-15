@@ -495,10 +495,16 @@ def run_year_end(company, wh):
 
 	# MTD carry is adjacent-month (workbook v2.05): the Dec carry sits in
 	# January's pool and rolls forward through SEQUENTIAL monthly settlements
+	# a month is settled while previous-open (DR-69): the machine runs the year
+	# again from January, one month at a time. A month with no Inventory Period
+	# passed without that, but only until another suite had left the company one
+	# (verify_since_zero_counter commits the previous month): pack_open froze it
+	# and the engine rightly refused it here, so a later run on the site failed.
+	frappe.db.set_value("Inventory Period", {"company": company, "status": "OPEN"}, "status", "SETTLED_FROZEN",
+		update_modified=False)
 	sett2 = None
 	for m in range(1, today.month + 1):
-		if m == today.month:
-			pack_open(company, today)  # a month is settled while previous-open (DR-69)
+		pack_open(company, today.replace(month=m, day=1))
 		sett2 = e2.close_period(year=today.year, month=m, sc=12,
 			source=("Stock Reconciliation", sr.name))
 	check("new-year sequential settles roll the carry (last var 300)",
