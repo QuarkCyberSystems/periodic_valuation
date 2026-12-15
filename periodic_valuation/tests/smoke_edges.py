@@ -2,7 +2,8 @@
 
 Covers the scenarios previously proven only in the reference simulator:
 backdated C1/C2 (negative prior period, client-locked anchors), PI invoice
-difference via stock ratio, purchase return with reference, company-scope
+difference via stock ratio, the same in a foreign currency, documents in a UOM
+other than the stock UOM, purchase return with reference, company-scope
 transfer neutrality, warehouse-scope two-leg transfer, full issue-out reset,
 and SI update_stock issues. Rolled back unless commit=True.
 """
@@ -32,22 +33,25 @@ def make_item(code, include_warehouse=0):
 	return code
 
 
-def make_pr(item, wh, qty, rate, posting_date=None):
+def make_pr(item, wh, qty, rate, posting_date=None, row=None, **fields):
+	"""`row` adds to the item row (uom, conversion_factor), `fields` to the
+	document (currency, conversion_rate)."""
 	pr = frappe.get_doc({
 		"doctype": "Purchase Receipt", "company": COMPANY, "supplier": "_SMK Supplier",
 		"posting_date": posting_date or nowdate(), "set_posting_time": 1,
-		"items": [{"item_code": item, "qty": qty, "rate": rate, "warehouse": wh}],
+		"items": [{"item_code": item, "qty": qty, "rate": rate, "warehouse": wh, **(row or {})}],
+		**fields,
 	})
 	pr.insert(ignore_permissions=True)
 	pr.submit()
 	return pr
 
 
-def make_dn(item, wh, qty, posting_date=None):
+def make_dn(item, wh, qty, posting_date=None, row=None):
 	dn = frappe.get_doc({
 		"doctype": "Delivery Note", "company": COMPANY, "customer": "_SMK Customer",
 		"posting_date": posting_date or nowdate(), "set_posting_time": 1,
-		"items": [{"item_code": item, "qty": qty, "rate": 25, "warehouse": wh}],
+		"items": [{"item_code": item, "qty": qty, "rate": 25, "warehouse": wh, **(row or {})}],
 	})
 	dn.insert(ignore_permissions=True)
 	dn.submit()
@@ -81,6 +85,40 @@ def make_purchase_return(pr, qty, posting_date=None):
 	return ret
 
 
+def foreign_currency():
+	"""A currency other than the company's, enabled for posting."""
+	base = frappe.get_cached_value("Company", COMPANY, "default_currency")
+	code = "EUR" if base != "EUR" else "USD"
+	if not frappe.db.exists("Currency", code):
+		frappe.get_doc({"doctype": "Currency", "currency_name": code, "enabled": 1}).insert(ignore_permissions=True)
+	frappe.db.set_value("Currency", code, "enabled", 1, update_modified=False)
+	return code
+
+
+def bill_receipt(pr, rate, posting_date=None, row=None, **fields):
+	"""A Purchase Invoice of the whole of `pr`'s first row at `rate`, submitted."""
+	line = pr.items[0]
+	pi = frappe.get_doc({
+		"doctype": "Purchase Invoice", "company": COMPANY, "supplier": pr.supplier,
+		"posting_date": posting_date or nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": line.item_code, "qty": line.qty, "rate": rate, "warehouse": line.warehouse,
+			"purchase_receipt": pr.name, "pr_detail": line.name, **(row or {})}],
+		**fields,
+	})
+	pi.insert(ignore_permissions=True)
+	pi.submit()
+	return pi
+
+
+def voucher_gl(name):
+	"""{account: net debit} of everything posted under the voucher `name`."""
+	net = {}
+	for g in frappe.get_all("GL Entry", filters={"voucher_no": name, "is_cancelled": 0},
+			fields=["account", "debit", "credit"]):
+		net[g.account] = flt(net.get(g.account, 0.0) + flt(g.debit) - flt(g.credit), 2)
+	return {account: amount for account, amount in net.items() if amount}
+
+
 def ipb(item, warehouse=""):
 	rows = frappe.get_all(
 		"Inventory Period Balance",
@@ -98,6 +136,116 @@ def ipb_period(item, year, month, warehouse=""):
 		fields=["*"], limit=1,
 	)
 	return rows[0] if rows else None
+
+
+def check_foreign_currency_invoice(wh):
+	"""Signed plan, "Invoice Difference in Foreign Currency":
+
+	    inventory component = unit price difference x the RECEIPT's exchange rate
+	    FX variance         = (billed - received, company currency) - inventory component
+
+	The component splits between inventory and price difference by stock
+	coverage; the FX variance goes wholly to Exchange Gain/Loss. The figures
+	are the design's FX acceptance numbers (design section 4; workbook v9,
+	"FX Scenario" and "FX with Stock Ratio"):
+
+	  FX    20 x 50 at 1.10 = 1,100 received, 20 x 52 at 1.15 = 1,196 billed:
+	        difference 96; component 2 x 20 x 1.10 = 44; FX 96 - 44 = 52.
+	        All 20 on hand: 44 to inventory, 1,144, MAP 57.20
+	  FX2   the same with 10 already issued (10 x 55 = 550 left): 10 / 20 of
+	        the 44 to inventory = 22, 22 to price difference, FX still 52;
+	        550 + 22 = 572, MAP 57.20
+	  FX3   3 x 100 at 10,000 = 3,000,000 received, 3 x 120 at 13,000 =
+	        4,680,000 billed: difference 1,680,000; component 20 x 3 x 10,000
+	        = 600,000; FX 1,080,000; inventory 3,600,000, MAP 1,200,000"""
+	from periodic_valuation.shared.accounts import get_inventory_account, get_offset_account
+
+	fccy = foreign_currency()
+	srbnb = frappe.get_cached_value("Company", COMPANY, "stock_received_but_not_billed")
+	#    tag    received              billed          issued  received  inventory  price diff  FX        billed     closing    MAP
+	for tag, (qty, price, rate), (new_price, new_rate), issued, received, to_stock, to_diff, to_fx, billed, closing, map_after in (
+		("FX", (20, 50, 1.10), (52, 1.15), 0, 1100.0, 44.0, 0.0, 52.0, 1196.0, 1144.0, 57.2),
+		("FX2", (20, 50, 1.10), (52, 1.15), 10, 1100.0, 22.0, 22.0, 52.0, 1196.0, 572.0, 57.2),
+		("FX3", (3, 100, 10000), (120, 13000), 0, 3000000.0, 600000.0, 0.0, 1080000.0, 4680000.0, 3600000.0, 1200000.0),
+	):
+		it = make_item(f"_SMK-{tag}")
+		pr = make_pr(it, wh, qty, price, currency=fccy, conversion_rate=rate)
+		ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": pr.name},
+			fields=["value_delta", "exchange_rate_at_receipt"])
+		check(f"{tag}: the receipt is valued at its own exchange rate ({received:,.0f}) and stamps it ({rate})",
+			len(ev) == 1 and flt(ev[0].value_delta, 2) == received and flt(ev[0].exchange_rate_at_receipt) == rate, str(ev))
+		if issued:
+			make_dn(it, wh, issued)
+		pi = bill_receipt(pr, new_price, currency=fccy, conversion_rate=new_rate)
+		ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": pi.name},
+			fields=["reason_code", "value_delta", "expense_portion", "fx_variance"])
+		check(f"{tag}: the price part at the receipt's rate - {to_stock:,.0f} to inventory, {to_diff:,.0f} to price "
+			f"difference; the rest, {to_fx:,.0f}, is FX",
+			len(ev) == 1 and ev[0].reason_code == "fx_adjust" and flt(ev[0].value_delta, 2) == to_stock
+			and flt(ev[0].expense_portion, 2) == to_diff and flt(ev[0].fx_variance, 2) == to_fx, str(ev))
+		stock = get_inventory_account(COMPANY, it, wh)
+		diff_account = get_offset_account(COMPANY, it, wh, "price_difference")
+		fx_account = get_offset_account(COMPANY, it, wh, "fx_gain_loss")
+		expected = {srbnb: received, stock: to_stock, diff_account: to_diff, fx_account: to_fx, pi.credit_to: -billed}
+		gl = voucher_gl(pi.name)
+		check(f"{tag}: GL Dr GR/IR {received:,.0f} / Stock {to_stock:,.0f} / Price Difference {to_diff:,.0f} / "
+			f"Exchange Gain/Loss {to_fx:,.0f}, Cr Supplier {billed:,.0f}, nothing else",
+			len(expected) == 5 and gl == {a: x for a, x in expected.items() if x}, str(gl))
+		c = ipb(it)
+		check(f"{tag}: inventory closes at {closing:,.0f}, MAP {map_after:,.2f} - the FX variance never touches it",
+			flt(c.closing_value, 2) == closing and flt(c.moving_avg_price, 4) == map_after,
+			f"{c.closing_qty}/{c.closing_value}/{c.moving_avg_price}")
+
+
+def check_alternate_uom(wh):
+	"""Signed plan, "UOM Handling" and rule 9: a document may use another UOM;
+	events, balances and prices are in the item's stock UOM. A Box is 12 Nos.
+
+	  receipt   40 Nos x 10.00 = 400
+	  receipt   5 Box x 150.00 = 750 = 60 Nos x 12.50 -> 100 Nos / 1,150, MAP 11.50
+	  issue     5 Box = 60 Nos x 11.50 = 690 -> 40 Nos / 460
+	  invoice   5 Box at 162.00: difference 5 x 12.00 = 60 on 60 Nos. 40 Nos on
+	            hand do not cover 60: 40 / 100 received = 0.4 -> 24 to
+	            inventory, 36 to price difference -> 40 Nos / 484, MAP 12.10
+	            (read as 5, the 40 would cover it and all 60 would go to stock)"""
+	it = make_item("_SMK-UOM")
+	stock_uom = frappe.db.get_value("Item", it, "stock_uom")
+	box = {"uom": "Box", "conversion_factor": 12}
+	if not frappe.db.exists("UOM", "Box"):
+		frappe.get_doc({"doctype": "UOM", "uom_name": "Box"}).insert(ignore_permissions=True)
+	doc = frappe.get_doc("Item", it)
+	if not any(u.uom == "Box" for u in doc.uoms):
+		doc.append("uoms", dict(box))
+		doc.save(ignore_permissions=True)
+
+	def movement(voucher):
+		return [(x.qty_delta, x.stock_uom) for x in frappe.get_all("Stock Movement Event",
+			filters={"source_docname": voucher}, fields=["qty_delta", "stock_uom"])]
+
+	make_pr(it, wh, 40, 10)
+	pr = make_pr(it, wh, 5, 150, row=box)
+	c = ipb(it)
+	check("UOM: a receipt of 5 Box of 12 at 150 is 60 units at 12.50 - 100 / 1,150, MAP 11.50",
+		movement(pr.name) == [(60, stock_uom)] and flt(c.closing_qty) == 100 and flt(c.closing_value, 2) == 1150
+		and flt(c.moving_avg_price, 4) == 11.5,
+		f"{movement(pr.name)} {c.closing_qty}/{c.closing_value}/{c.moving_avg_price}")
+
+	dn = make_dn(it, wh, 5, row=box)
+	ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": dn.name}, pluck="value_delta")
+	c = ipb(it)
+	check("UOM: an issue of 5 Box is 60 units at MAP 11.50 = 690 - 40 / 460 left",
+		movement(dn.name) == [(-60, stock_uom)] and [flt(x, 2) for x in ev] == [-690]
+		and flt(c.closing_qty) == 40 and flt(c.closing_value, 2) == 460,
+		f"{movement(dn.name)} {ev} {c.closing_qty}/{c.closing_value}")
+
+	pi = bill_receipt(pr, 162, row=box)
+	ev = frappe.get_all("Inventory Valuation Event", filters={"source_docname": pi.name},
+		fields=["value_delta", "expense_portion"])
+	c = ipb(it)
+	check("UOM: an invoice difference of 60 on 5 Box is covered by units, 40 of 60 - 24 to inventory, 36 to price difference",
+		len(ev) == 1 and flt(ev[0].value_delta, 2) == 24 and flt(ev[0].expense_portion, 2) == 36
+		and flt(c.closing_value, 2) == 484 and flt(c.moving_avg_price, 4) == 12.1,
+		f"{ev} {c.closing_value}/{c.moving_avg_price}")
 
 
 def run(commit=False):
@@ -188,6 +336,12 @@ def run(commit=False):
 	c = ipb(it)
 	check("PI diff MAP recalc", flt(c.moving_avg_price, 2) == flt((800 + 80) / 80, 2),
 		str(c.moving_avg_price))
+
+	# ============ PI invoice difference in a FOREIGN CURRENCY (GA-0003-01-R051)
+	check_foreign_currency_invoice(wh)
+
+	# ============ documents in a UOM other than the stock UOM (GA-0003-01-R005)
+	check_alternate_uom(wh)
 
 	# ============ purchase return WITH reference at original cost
 	it = make_item("_SMK-RET")
