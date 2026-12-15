@@ -18,6 +18,11 @@ account) on day 1 of the current period:
   Z   no stock in the current period: the whole carry to revaluation
   S   a same-period adjustment carries nothing
   L   a landed cost into the previous period, current negative: revalued
+  F   the inventory component of a foreign-currency invoice difference (+44),
+      current negative: the 44 to revaluation, the FX variance (52) stays in
+      the previous period; F0 a decrease of -66 the current 55 cannot hold
+  M   an MR21 revaluation (-150) dated in the previous period, current
+      negative; M0 one of -700 the current 400 cannot hold
   R   cancellations restore every case exactly - dated today and dated in
       the previous period; the revaluation leg reverses with them
   every case: inventory GL equals the valuation events per period and the
@@ -26,11 +31,19 @@ account) on day 1 of the current period:
 Rolled back unless commit=True."""
 
 import frappe
-from frappe.utils import add_months, flt, get_first_day, nowdate
+from frappe.utils import add_months, flt, get_first_day, get_last_day, nowdate
 
-from periodic_valuation.periodic_moving_average.kernel import get_offset_account
+from periodic_valuation.periodic_moving_average.kernel import get_offset_account, post_value_event
 from periodic_valuation.shared.accounts import get_inventory_account
-from periodic_valuation.tests.smoke_edges import COMPANY, ipb_period, make_dn, make_item, make_pr
+from periodic_valuation.tests.smoke_edges import (
+	COMPANY,
+	bill_receipt,
+	foreign_currency,
+	ipb_period,
+	make_dn,
+	make_item,
+	make_pr,
+)
 from periodic_valuation.tests.smoke_kernel import ensure_masters
 
 CHECKS = []
@@ -63,17 +76,29 @@ def cancel(doctype, name, posting_date=None):
 	return cx
 
 
+def revalue(item, wh, posting_date, value_delta, account):
+	"""An MR21 revaluation posted as Stock Revaluation posts it on submit. Not
+	through the document: it works its amount out on the latest period's
+	balance, so it cannot state a previous period's."""
+	return post_value_event(COMPANY, item, wh, source=("Item", item, None), posting_date=posting_date,
+		reason="revaluation", value_delta=value_delta, offset_account=account)
+
+
 def carry_events(source_docname):
 	return frappe.get_all("Inventory Valuation Event",
 		filters={"source_docname": source_docname, "reason_code": "carry_revaluation", "is_cancelled": 0},
 		fields=["name", "value_delta", "posting_date", "period_month", "caused_by_event_id"])
 
 
-def gl_net(item, account):
+def gl_net(item, account, month=None):
+	"""Net debit on `account` from the item's valuation events; `month` is any
+	day of the one month to read."""
+	days = (get_first_day(month), get_last_day(month)) if month else ("1900-01-01", "2999-12-31")
 	return flt(frappe.db.sql(
 		"""select coalesce(sum(g.debit - g.credit), 0) from `tabGL Entry` g
 		join `tabInventory Valuation Event` e on e.name = g.valuation_event_id
-		where e.item_code = %s and g.account = %s and g.is_cancelled = 0""", (item, account))[0][0], 2)
+		where e.item_code = %s and g.account = %s and g.is_cancelled = 0
+		and g.posting_date between %s and %s""", (item, account, *days))[0][0], 2)
 
 
 def sle_value(item):
@@ -216,6 +241,71 @@ def _run():
 		and [flt(e.value_delta, 2) for e in carry_events(lcv.name)] == [-200], f"{p.closing_value} {c.closing_value}")
 	consistent("L", el)
 
+	# ---- F: the inventory component of a foreign-currency invoice difference ----
+	# 20 x 50 at 1.10 = 1,100 received; 20 x 52 at 1.15 = 1,196 billed: 96 more,
+	# of which 2 x 20 x 1.10 = 44 is price (inventory) and 52 is FX
+	fccy = foreign_currency()
+	f = make_item("_CA-F")
+	fx_acct = get_offset_account(COMPANY, f, wh, "fx_gain_loss")
+	pr = make_pr(f, wh, 20, 50, posting_date=d5, currency=fccy, conversion_rate=1.10)   # prior 20 / 1,100
+	make_dn(f, wh, 30)                                        # current -10 / -550, frozen 55
+	pi_f = bill_receipt(pr, 52, posting_date=d7, currency=fccy, conversion_rate=1.15)
+	p, c = state(f)
+	ev = carry_events(pi_f.name)
+	check("F: the prior period takes the 44 (1,100 -> 1,144); the current keeps -10 / -550 at frozen MAP 55",
+		flt(p.closing_value, 2) == 1144 and flt(c.closing_qty) == -10 and flt(c.closing_value, 2) == -550
+		and flt(c.frozen_map, 4) == 55, f"{p.closing_value} {c.closing_qty}/{c.closing_value}/{c.frozen_map}")
+	check("F: the carried 44 goes to revaluation on day 1 of the current period (Dr Revaluation 44 / Cr Stock 44)",
+		len(ev) == 1 and flt(ev[0].value_delta, 2) == -44 and str(ev[0].posting_date) == str(cur)
+		and gl_net(f, reval_acct, cur) == 44 and gl_net(f, reval_acct, prior) == 0,
+		f"{ev} {gl_net(f, reval_acct, cur)}")
+	check("F: only the inventory component travels - the FX variance, 52, stays in the prior period",
+		gl_net(f, fx_acct, prior) == 52 and gl_net(f, fx_acct, cur) == 0,
+		f"{gl_net(f, fx_acct, prior)} {gl_net(f, fx_acct, cur)}")
+	consistent("F", f)
+
+	# 20 x 47 at 1.15 = 1,081 billed: 19 less, of which -3 x 20 x 1.10 = -66 is
+	# price and -19 + 66 = 47 is FX
+	f0 = make_item("_CA-F0")
+	pr = make_pr(f0, wh, 20, 50, posting_date=d5, currency=fccy, conversion_rate=1.10)
+	make_dn(f0, wh, 19)                                       # current 1 / 55
+	pi_f0 = bill_receipt(pr, 47, posting_date=d7, currency=fccy, conversion_rate=1.15)
+	p, c = state(f0)
+	check("F0: prior 1,034; current lands on zero (55 - 66 + 11), the part below zero, -11, to revaluation",
+		flt(p.closing_value, 2) == 1034 and flt(c.closing_value, 2) == 0 and flt(c.closing_qty) == 1
+		and [flt(e.value_delta, 2) for e in carry_events(pi_f0.name)] == [11]
+		and gl_net(f0, reval_acct, cur) == -11 and gl_net(f0, fx_acct, prior) == 47,
+		f"{p.closing_value} {c.closing_qty}/{c.closing_value} {carry_events(pi_f0.name)}")
+	consistent("F0", f0)
+
+	# ---- M: an MR21 revaluation dated in the previous period --------------------
+	m = make_item("_CA-M")
+	make_pr(m, wh, 100, 10, posting_date=d5)                  # prior 100 / 1,000
+	make_dn(m, wh, 120)                                       # current -20 / -200, frozen 10
+	revalue(m, wh, d7, 100 * (8.5 - 10), reval_acct)          # -150
+	p, c = state(m)
+	ev = carry_events(m)
+	check("M: the prior period takes the -150 (1,000 -> 850); the current keeps -20 / -200 at frozen MAP 10",
+		flt(p.closing_value, 2) == 850 and flt(c.closing_qty) == -20 and flt(c.closing_value, 2) == -200
+		and flt(c.frozen_map, 4) == 10, f"{p.closing_value} {c.closing_qty}/{c.closing_value}/{c.frozen_map}")
+	check("M: the carried -150 goes to revaluation on day 1 of the current period (Dr Stock 150 / Cr Revaluation 150), "
+		"after the revaluation's own Dr Revaluation 150 in the prior",
+		len(ev) == 1 and flt(ev[0].value_delta, 2) == 150 and str(ev[0].posting_date) == str(cur)
+		and ev[0].caused_by_event_id and gl_net(m, reval_acct, prior) == 150 and gl_net(m, reval_acct, cur) == -150,
+		f"{ev} {gl_net(m, reval_acct, prior)} {gl_net(m, reval_acct, cur)}")
+	consistent("M", m)
+
+	m0 = make_item("_CA-M0")
+	make_pr(m0, wh, 100, 20, posting_date=d5)                 # prior 100 / 2,000
+	make_dn(m0, wh, 80)                                       # current 20 / 400
+	revalue(m0, wh, d7, 100 * (13 - 20), reval_acct)          # -700
+	p, c = state(m0)
+	check("M0: prior 1,300; current lands on zero (400 - 700 + 300), the part below zero, -300, to revaluation",
+		flt(p.closing_value, 2) == 1300 and flt(c.closing_value, 2) == 0 and flt(c.closing_qty) == 20
+		and [flt(e.value_delta, 2) for e in carry_events(m0)] == [300] and gl_net(m0, reval_acct, cur) == -300,
+		f"{p.closing_value} {c.closing_qty}/{c.closing_value} {carry_events(m0)}")
+	consistent("M0", m0)
+
 	# ---- R: cancellations restore exactly -------------------------------------
 	cancel("Purchase Invoice", pi_b.name)                     # dated today
 	p, c = state(b)
@@ -233,6 +323,12 @@ def _run():
 	check("R: A+ cancelled - current -200, revaluation nets to zero",
 		flt(c.closing_value, 2) == -200 and gl_net(ap, reval_acct) == 0, f"{c.closing_value} {gl_net(ap, reval_acct)}")
 	consistent("R-A+", ap)
+	cancel("Purchase Invoice", pi_f.name)
+	p, c = state(f)
+	check("R: F cancelled - current -550, revaluation and Exchange Gain/Loss net to zero",
+		flt(c.closing_value, 2) == -550 and gl_net(f, reval_acct) == 0 and gl_net(f, fx_acct) == 0,
+		f"{c.closing_value} {gl_net(f, reval_acct)} {gl_net(f, fx_acct)}")
+	consistent("R-F", f)
 	cancel("Landed Cost Voucher", lcv.name)
 	p, c = state(el)
 	check("R: L cancelled - current -200, revaluation nets to zero",
