@@ -517,6 +517,23 @@ def _view_change(wh, today, prev):
 		check("16: a movement in the OPEN month refuses the view change, and the view stays",
 			f"{busy} has activity in the open month {today.year}-{today.month:02d}" in msg
 			and state(busy) == before == {"view": "MTD", "settled": {last: ("MTD", 10.0)}}, msg or state(busy))
+		# a variance with no stock value: an invoice 3 dearer than its receipt of last month
+		priced = pack.std_item("_DR69-VIEW-PRICED")
+		pack.scv_release(priced, *last, 10)
+		receipt = pack.make_pr(priced, wh, 10, 10, posting_date=str(add_days(prev, 1)))
+		StdEngine(pack.COMPANY, priced).close_period(year=prev.year, month=prev.month, sc=10, source=("Item", priced))
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
+
+		frappe.db.set_single_value("Buying Settings", "maintain_same_rate", 0)
+		frappe.db.set_single_value("Accounts Settings", "over_billing_allowance", 100)
+		invoice = make_purchase_invoice(receipt.name)
+		invoice.items[0].rate = 13
+		invoice.bill_no, invoice.bill_date = "INV-DR69-VIEW", nowdate()
+		invoice.insert(ignore_permissions=True)
+		invoice.submit()
+		msg = _refusal(lambda: submit(view_change(priced)))
+		check("16: an invoice price difference of 30 in the OPEN month refuses it too",
+			f"{priced} has activity in the open month" in msg and state(priced)["view"] == "MTD", msg or state(priced))
 		pack.open_month_after(today)
 		msg = _attempt(lambda: submit(request))
 		# pool 10 carried + 20 of the month over 20 units, all on hand

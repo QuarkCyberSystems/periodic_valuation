@@ -224,9 +224,9 @@ def run(commit=False):
 	sett = eng.close_period(year=today.year, month=today.month, sc=10, source=("Item", item_s))
 	refused("Create Cancellation dated today is refused while today's month is settled for the item",
 		lambda: make_cancellation("Purchase Receipt", pr_s.name), "already settled", item_s, "next open month")
-	check("the refused Create Cancellation leaves no document and no settlement delta",
+	check("the refused Create Cancellation leaves no document and no settlement correction",
 		not frappe.db.exists("Purchase Receipt", {"cancellation_against": pr_s.name})
-		and not one_ive(item_code=item_s, std_trans="Sett - Delta"),
+		and not one_ive(item_code=item_s, std_trans="LC"),
 		str(one_ive(item_code=item_s)))
 
 	# ------------------------------------- settlement / run / governance records

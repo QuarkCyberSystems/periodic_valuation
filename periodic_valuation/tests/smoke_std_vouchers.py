@@ -226,21 +226,17 @@ def run_reversals(company, wh):
 		f"{sett.es_var}/{sett.out_var}")
 
 	eng.reverse_event(iss.name, source=src, posting_date=f"{year}-06-05")
+	# the 8 comes off expense into the current period's price variance, where its
+	# settlement shares it; stock is not touched (Vivek, 15/12/2026)
 	delta = frappe.get_all("Inventory Valuation Event",
-		filters={"item_code": item2, "std_trans": "Sett - Delta"}, fields=["name", "total_sc"])
-	check("post-close delta event +8", delta and flt(delta[0].total_sc, 2) == 8.00, str(delta))
-	dgl = frappe.get_all("GL Entry",
-		filters={"valuation_event_id": delta[0].name if delta else "x", "is_cancelled": 0},
-		fields=["account", "debit", "credit"])
+		filters={"item_code": item2, "std_trans": "LC", "reason_code": "settlement"}, fields=["name", "total_sc", "total_ac"])
+	check("the settled share is corrected by 8, with no stock value",
+		[(flt(d.total_sc, 2), flt(d.total_ac, 2)) for d in delta] == [(0, 8)], str(delta))
 	a = eng.accounts()
-	inv_leg = next((g for g in dgl if g.account == a.stock), None)
-	adj_leg = next((g for g in dgl if g.account == a.cogs_adj), None)
-	check("delta GL: Dr Inventory 8 / Cr COGS Adjustment 8",
-		inv_leg and flt(inv_leg.debit, 2) == 8.00 and adj_leg and flt(adj_leg.credit, 2) == 8.00,
-		str(dgl))
-	# variance of the reversed issue is zero, so the current pool is untouched
-	check("current pool untouched by issue reversal",
-		flt(eng.own_ppv(year, 6), 2) == 0, str(eng.own_ppv(year, 6)))
+	gl = {g.account: flt(flt(g.debit) - flt(g.credit), 2) for g in frappe.get_all("GL Entry",
+		filters={"valuation_event_id": delta[0].name if delta else "x", "is_cancelled": 0}, fields=["account", "debit", "credit"])}
+	check("its GL: Dr Purchase Price Variance 8 / Cr COGS Adjustment 8", gl == {a.ppv: 8, a.cogs_adj: -8}, str(gl))
+	check("the current pool holds the 8", flt(eng.own_ppv(year, 6), 2) == 8, str(eng.own_ppv(year, 6)))
 
 
 def run_sce_isvc(company):

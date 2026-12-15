@@ -19,6 +19,16 @@ B and C begin, and the document is:
   late       made in C, dated in B (a backdate, with its companion in C)
   older      made in B, dated in A (its companion in B), cancelled once C is
              open: the companion's month is no longer the cancellation's
+  settled    made in B, B settled once C is open, then cancelled in C
+  settled twice  made in A, A and B settled, then cancelled in C
+
+After a settled history C is settled too, and the item is compared again (a
+receipt or an issue; a transfer's out-leg cancelled in a later month nets that
+month's issues, which the settlement shares its variance by): the
+consumption share B's settlement booked with the document in it must have
+come back (Vivek, 15/12/2026). The variance accounts are then compared as one
+figure: the correction goes through price variance, whichever of the two
+pools it came from.
 
 with the Cancellation dated in C and, where the document's month is still
 open, in B. A case core or the kernel refuses with the document is an error
@@ -31,7 +41,7 @@ import itertools
 import traceback
 
 import frappe
-from frappe.utils import add_days, add_months, flt, get_first_day, getdate, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, get_last_day, getdate, nowdate
 
 from periodic_valuation.tests import uat_std_pack as pack
 from periodic_valuation.tests.clock import at, steady
@@ -39,7 +49,8 @@ from periodic_valuation.tests.clock import at, steady
 CHECKS = []
 LATEST, FIRST = "Latest day of the period", "First day of the period"
 # history -> months the Cancellation is dated in
-HISTORIES = {"month": "C", "previous": "CB", "corrected": "CB", "late": "CB", "older": "CB"}
+HISTORIES = {"month": "C", "previous": "CB", "corrected": "CB", "late": "CB", "older": "CB", "settled": "C",
+	"settled twice": "C"}
 
 
 def check(label, ok, detail=""):
@@ -81,8 +92,8 @@ def _run():
 				if option == FIRST and history not in ("late", "previous"):
 					continue
 				control, _before = _play(months, view, per_warehouse, history)
-				for kind, cancelled_in in itertools.product(("receipt", "transfer") if per_warehouse
-						else ("receipt", "issue"), dated):
+				kinds = ("receipt", "transfer") if per_warehouse else ("receipt", "issue")
+				for kind, cancelled_in in itertools.product(kinds, dated):
 					if option == FIRST and history != "late" and (history, cancelled_in) != ("previous", "B"):
 						continue  # the option only dates the bridges of what is backdated
 					label = (f"{option.split()[0]} day, {view}, {'warehouse' if per_warehouse else 'company'}: {kind}, "
@@ -93,8 +104,9 @@ def _run():
 						frappe.clear_last_message()
 						check(label, False, f"refused: {frappe.utils.strip_html(str(e))[:160]}")
 						continue
-					wrong = {k: (stands.get(k), control.get(k)) for k in set(stands) | set(control)
-						if stands.get(k) != control.get(k) and not (cancelled_in == "C" and k.startswith("B "))}
+					compared = set(stands) | {k for k in control if kind != "transfer" or not k.endswith("C settled")}
+					wrong = {k: (stands.get(k), control.get(k)) for k in compared
+						if not _same(stands.get(k), control.get(k)) and not (cancelled_in == "C" and k.startswith("B "))}
 					if cancelled_in == "C":
 						wrong.update({k: v for k, v in before.items() if v[0] != v[1]})
 					check(label, not wrong, f"(with the document, without it) {wrong}")
@@ -102,11 +114,18 @@ def _run():
 		frappe.db.rollback(save_point="std_cancel_matrix")
 
 
+def _same(a, b):
+	"""Equal, or a cent apart: a settlement rounds its shares."""
+	a, b = (x if isinstance(x, tuple) else (x,) for x in (a or 0, b or 0))
+	return len(a) == len(b) and all(abs(flt(x) - flt(y)) < 0.025 for x, y in zip(a, b))
+
+
 def _play(months, view, per_warehouse, history, kind=None, cancelled_in=None):
 	"""One history on a new item; `kind` None leaves the document out. Returns
 	where the item stands, and month B's value beside quantity x its standard;
 	rolls the history back."""
 	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine, get_active_standard_cost
 
 	wh, wh2 = pack.ensure_company()
 	doc = None
@@ -138,20 +157,36 @@ def _play(months, view, per_warehouse, history, kind=None, cancelled_in=None):
 			se.submit()
 			return se
 
+		def settle(month):
+			for w in (wh, wh2) if per_warehouse else (None,):
+				StdEngine(pack.COMPANY, item, w).close_period(year=month.year, month=month.month,
+					sc=flt(get_active_standard_cost(pack.COMPANY, item, w, get_last_day(month)).standard_cost),
+					source=("Item", item))
+
 		a, b, c = months["A"], months["B"], months["C"]
+		settled = history.startswith("settled")
 		pack.make_period(a.year, a.month, "OPEN")
 		with at(add_days(a, 9)):
 			cost(a, 10)
 			pack.make_pr(item, wh, 100, 10, posting_date=str(add_days(a, 1)))
 			if per_warehouse:
 				pack.make_pr(item, wh2, 40, 13, posting_date=str(add_days(a, 1)))
+			if settled:
+				# a variance and consumption of every month's own, for the settlements to share
+				pack.make_pr(item, wh, 30, 12, posting_date=str(add_days(a, 2)))
+				pack.make_dn(item, wh, 26, posting_date=str(add_days(a, 3)))
+				if kind and history == "settled twice":
+					doc = post(add_days(a, 4))
 		pack.open_month_after(a)
 		with at(add_days(b, 9)):
 			cost(b, 12)
-			if kind and history in ("previous", "corrected"):
+			if kind and history in ("previous", "corrected", "settled"):
 				doc = post(add_days(b, 3))
 			elif kind and history == "older":
 				doc = post(add_days(a, 4))
+			if settled:
+				settle(a)
+				pack.make_dn(item, wh, 14, posting_date=str(add_days(b, 5)))
 		pack.open_month_after(b)
 		with at(add_days(c, 5)):
 			if history == "corrected":
@@ -163,6 +198,9 @@ def _play(months, view, per_warehouse, history, kind=None, cancelled_in=None):
 				doc = post(add_days(c, 3))
 			if history == "month":
 				cost(c, 17)
+			if settled:
+				settle(b)
+				pack.make_dn(item, wh, 11, posting_date=str(add_days(c, 4)))
 		if doc:
 			with at(add_days(c, 9)):
 				cancellation = frappe.get_doc(doc.doctype, make_cancellation(doc.doctype, doc.name))
@@ -171,6 +209,17 @@ def _play(months, view, per_warehouse, history, kind=None, cancelled_in=None):
 				cancellation.save(ignore_permissions=True)
 				cancellation.submit()
 		standards = {"B": 13 if history == "corrected" else 12}
+		if settled:
+			stands = _stands(item, {"C": c})
+			after = {}
+			if kind != "transfer":
+				pack.open_month_after(c)
+				settle(c)
+				after = _stands(item, {"C": c})
+			pools = [f"GL {StdEngine(pack.COMPANY, item, wh).accounts()[x]}" for x in ("ppv", "reserve")]
+			for figures in filter(None, (stands, after)):
+				figures["GL variance accounts"] = flt(sum(figures.pop(x, 0) for x in pools), 2)
+			return {**stands, **{f"{k}, C settled": v for k, v in after.items()}}, {}
 		stands = _stands(item, {"B": b, "C": c})
 		return stands, {f"{k} at its own standard": (value, flt(qty * (standards["B"] + (3 if k == f"B {wh2}" else 0)), 2))
 			for k, (qty, value) in ((k, v) for k, v in stands.items() if k.startswith("B "))}

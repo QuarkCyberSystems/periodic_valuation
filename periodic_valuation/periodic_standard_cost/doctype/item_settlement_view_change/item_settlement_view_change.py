@@ -51,12 +51,14 @@ class ItemSettlementViewChange(Document):
 				"period_year": year, "period_month": month}, "status")
 			if status == "OPEN":
 				# a month is settled once the next is open (DR-69): the OPEN
-				# month may hold only the previous settlement's carry; any
-				# movement there must settle under the old view first
-				if frappe.db.exists("Inventory Valuation Event", {**engine._scope_filters(),
+				# month may hold only the previous settlement's carry; anything
+				# else there must settle under the old view first - a movement,
+				# or a variance with no stock value of its own, as an invoice's
+				# price difference (Vivek, 15/12/2026)
+				if frappe.get_all("Inventory Valuation Event", filters={**engine._scope_filters(),
 						"period_year": year, "period_month": month, "is_cancelled": 0,
-						"std_trans": ("not in", ("", "Sett - Rev", "Sett - Rev - Reverse")),
-						"total_sc": ("!=", 0)}):
+						"std_trans": ("not in", ("", "Sett - Rev", "Sett - Rev - Reverse"))},
+						or_filters={"total_sc": ("!=", 0), "total_ac": ("!=", 0)}, limit=1):
 					frappe.throw(_("{0} has activity in the open month {1}-{2:02d}. Submit the view change once that month is previous-open (Open Next Period), so it settles under the current view first.").format(
 						self.item_code, year, month), title=_("Open Month Has Activity"))
 				continue

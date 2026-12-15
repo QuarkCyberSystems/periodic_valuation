@@ -608,7 +608,8 @@ def run_std(company, wh):
 		and flt(mirror[0].total_sc) == -1000 and flt(mirror[0].total_ac) == -1200
 		and mirror[0].reversal_of, str(mirror))
 
-	# --- F2 settled-period reversal posts a forward delta (worked example)
+	# --- F2 settled-period reversal corrects the settled share (worked example:
+	# 8 off expense, into the current period's price variance since 15/12/2026)
 	d = std_item("UAT-STD-DELTA")
 	release_scv(d, 10)
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
@@ -620,9 +621,9 @@ def run_std(company, wh):
 	sett_d = eng.close_period(year=2026, month=5, sc=10, source=src, entry_date="2026-06-01")
 	eng.reverse_event(iss.name, source=src, posting_date="2026-06-05")
 	delta = frappe.get_all("Inventory Valuation Event",
-		filters={"item_code": d, "std_trans": "Sett - Delta"}, fields=["total_sc"])
-	tc("STD TC-F2", flt(sett_d.es_var, 2) == 32 and delta
-		and flt(delta[0].total_sc, 2) == 8, f"{sett_d.es_var}/{delta}")
+		filters={"item_code": d, "std_trans": "LC", "reason_code": "settlement"}, fields=["total_sc", "total_ac"])
+	tc("STD TC-F2", flt(sett_d.es_var, 2) == 32 and [(flt(x.total_sc, 2), flt(x.total_ac, 2)) for x in delta] == [(0, 8)],
+		f"{sett_d.es_var}/{delta}")
 
 	# --- intent stamping on STD events
 	std_intents = frappe.get_all("Inventory Valuation Event",
