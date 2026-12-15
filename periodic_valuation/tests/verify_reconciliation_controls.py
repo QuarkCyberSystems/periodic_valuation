@@ -28,6 +28,16 @@ bench --site <site> execute periodic_valuation.tests.verify_reconciliation_contr
      14 with a Create Cancellation of the moved receipt (the real trigger)
  12  a company-scope item whose legs carry a warehouse and none (settlement-family
      events) is moved without failing (chief review A4-M1)
+ 15  the lock of check 1 on every other record that decides an inventory account
+     (design-conformance R056): the Item Default of an Item Group and of a Brand,
+     and the per-warehouse tables of an Item and of an Item Group. Each is saved
+     as a user saves it, so the hook is tested with the rule
+ 16  Item Settlement View Change settles what it can and refuses an item with
+     movements in the OPEN month (design-conformance R059); the previous
+     settlement's carry there is not a movement
+ 17  the repair is rolled back for the company, every step of it, when any one
+     open month's discrepancy grows - even while the other month's shrinks
+     (design-conformance R065)
 
 Savepoint-rolled-back; run on the throwaway site.
 """
@@ -69,6 +79,18 @@ def _refusal(fn):
 		return str(e) or "refused"
 	finally:
 		frappe.db.rollback(save_point="rc_refusal")
+
+
+def _attempt(fn):
+	"""Like _refusal, but what a successful call wrote stays."""
+	frappe.db.savepoint("rc_attempt")
+	try:
+		fn()
+		return ""
+	except frappe.ValidationError as e:
+		frappe.clear_last_message()
+		frappe.db.rollback(save_point="rc_attempt")
+		return str(e) or "refused"
 
 
 def _gates():
@@ -127,6 +149,10 @@ def _run():
 		msg = _refusal(company_change)
 		check("1: the company's default inventory account cannot change while an item holds stock",
 			"cannot change" in msg, msg)
+
+		_account_tables(wh)
+		_view_change(wh, today, prev)
+		_repair_rolled_back(wh, a, other, today, prev, pp, cp)
 
 		# ---- 2-4: the three conditions -----------------------------------------------
 		base = _gates()
@@ -359,3 +385,173 @@ def _run():
 			and (t[0].period_year, t[0].period_month) == (today.year, today.month), str(t))
 	finally:
 		frappe.db.rollback(save_point="recon_controls")
+
+
+def _account_tables(wh):
+	"""15 (R056): one stocked item per record that can decide its inventory account."""
+	from periodic_valuation.shared.accounts import get_inventory_account
+
+	first = pack.make_acc("_DR69 Stock A", "Asset", "Stock")
+	second = pack.make_acc("_DR69 Stock B", "Asset", "Stock")
+	root_group = frappe.db.get_value("Item Group", {"is_group": 1, "parent_item_group": ("in", ("", None))})
+	frappe.db.savepoint("dr69_account_tables")
+	try:
+		for n, (doctype, table, level, what) in enumerate((
+				("Item Group", "item_group_defaults", {"default_warehouse": wh}, "an Item Group's Item Default"),
+				("Brand", "brand_defaults", {"default_warehouse": wh}, "a Brand's Item Default"),
+				("Item", "item_default_warehouse_accounts", {"warehouse": wh}, "an Item's per-warehouse account"),
+				("Item Group", "item_group_default_warehouse_accounts", {"warehouse": wh},
+					"an Item Group's per-warehouse account")), start=1):
+			# an Item Group of its own: an account left on a shared group would decide for the next item
+			item, group = pack.std_item(f"_DR69-TABLE-{n}"), f"_DR69 Group {n}"
+			frappe.get_doc({"doctype": "Item Group", "item_group_name": group, "is_group": 0,
+				"parent_item_group": root_group}).insert(ignore_permissions=True)
+			frappe.db.set_value("Item", item, "item_group", group)
+			record = {"Item": item, "Item Group": group, "Brand": f"_DR69 Brand {n}"}[doctype]
+			if doctype == "Brand":
+				frappe.get_doc({"doctype": "Brand", "brand": record}).insert(ignore_permissions=True)
+				frappe.db.set_value("Item", item, "brand", record)
+
+			def save(account):
+				doc = frappe.get_doc(doctype, record)
+				doc.set(table, [{"company": pack.COMPANY, "default_inventory_account": account, **level}] if account else [])
+				doc.save(ignore_permissions=True)
+
+			# nothing held yet: the account can be set, and the item's stock posts to it
+			msg = _attempt(lambda: save(first))
+			today = getdate(nowdate())
+			pack.scv_release(item, today.year, today.month, 10)
+			pr = pack.make_pr(item, wh, 5, 10)
+			check(f"15: {what} can be set while its item holds nothing, and the item's stock posts to it",
+				not msg and pack.gl_net(voucher_no=pr.name).get(first) == 50.0, msg or pack.gl_net(voucher_no=pr.name))
+			changed, cleared = _refusal(lambda: save(second)), _refusal(lambda: save(None))
+			check(f"15: {what} can be neither changed nor cleared while its item holds stock",
+				all("cannot change" in msg and item in msg for msg in (changed, cleared)), (changed, cleared))
+			pack.make_dn(item, wh, 5)
+			msg = _attempt(lambda: save(second))
+			check(f"15: {what} can change once the stock is out",
+				not msg and get_inventory_account(pack.COMPANY, item, wh) == second, msg)
+	finally:
+		frappe.db.rollback(save_point="dr69_account_tables")
+
+
+def _view_change(wh, today, prev):
+	"""16 (R059): the settlement view changes only over settled months."""
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
+	def view_change(item):
+		doc = frappe.get_doc({"doctype": "Item Settlement View Change", "company": pack.COMPANY,
+			"item_code": item, "to_view": "YTD", "reason": "DR-69 (2)"}).insert(ignore_permissions=True)
+		doc.db_set({"status": "Approved", "approved_by": pack.APPROVER})   # approval itself: smoke_std_vouchers
+		return doc.name
+
+	def submit(name):
+		frappe.get_doc("Item Settlement View Change", name).submit()
+
+	def state(item):
+		return {"view": frappe.db.get_value("Item", item, "settlement_view"),
+			"settled": {(s.period_year, s.period_month): (s.settlement_view, flt(s.es_var, 2)) for s in frappe.get_all(
+				"Inventory Period Settlement", filters={"item_code": item, "cancelled": 0},
+				fields=["period_year", "period_month", "settlement_view", "es_var"])}}
+
+	last, this = (prev.year, prev.month), (today.year, today.month)
+	frappe.db.savepoint("dr69_view_change")
+	try:
+		for item in ("_DR69-VIEW-PENDING", "_DR69-VIEW-CARRY", "_DR69-VIEW-BUSY"):
+			pack.std_item(item)
+			pack.scv_release(item, *last, 10)
+			pack.make_pr(item, wh, 10, 11, posting_date=str(add_days(prev, 1)))   # previous-month variance 10
+		pending, carry, busy = "_DR69-VIEW-PENDING", "_DR69-VIEW-CARRY", "_DR69-VIEW-BUSY"
+		for item in (carry, busy):
+			StdEngine(pack.COMPANY, item).close_period(year=prev.year, month=prev.month, sc=10, source=("Item", item))
+		pack.make_pr(busy, wh, 10, 12)   # a movement of the OPEN month
+
+		msg = _attempt(lambda: submit(view_change(pending)))
+		check("16: the previous month's open variance settles under the old view, then the view changes",
+			state(pending) == {"view": "YTD", "settled": {last: ("MTD", 10.0)}}, msg or state(pending))
+		msg = _attempt(lambda: submit(view_change(carry)))
+		check("16: the settlement's carry into the OPEN month does not hold the view change back",
+			state(carry) == {"view": "YTD", "settled": {last: ("MTD", 10.0)}}, msg or state(carry))
+		request, before = view_change(busy), state(busy)
+		msg = _refusal(lambda: submit(request))
+		check("16: a movement in the OPEN month refuses the view change, and the view stays",
+			f"{busy} has activity in the open month {today.year}-{today.month:02d}" in msg
+			and state(busy) == before == {"view": "MTD", "settled": {last: ("MTD", 10.0)}}, msg or state(busy))
+		pack.open_month_after(today)
+		msg = _attempt(lambda: submit(request))
+		# pool 10 carried + 20 of the month over 20 units, all on hand
+		check("16: after Open Next Period the same request settles that month under the old view and changes the view",
+			state(busy) == {"view": "YTD", "settled": {last: ("MTD", 10.0), this: ("MTD", 30.0)}}, msg or state(busy))
+	finally:
+		frappe.db.rollback(save_point="dr69_view_change")
+
+
+def _repair_rolled_back(wh, a, other, today, prev, pp, cp):
+	"""17 (R065): a drift the repair does not mend hides a misrouted receipt from the previous month's gate,
+	so mending the receipt alone takes that month from 0 to 200 - while the open month goes from -200 to 0."""
+	from periodic_valuation.patches.v1_0 import dr69_reconcile_open_periods
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+	from periodic_valuation.shared.immutable import KERNEL_FLAG
+
+	def written():
+		"""Everything the repair can write, for the company."""
+		rows = lambda doctype, *fields: sorted(map(str, frappe.get_all(doctype,  # noqa: E731
+			filters={"company": pack.COMPANY}, fields=["name", *fields])))
+		return {"events": rows("Inventory Valuation Event", "is_cancelled"),
+			"gl": rows("GL Entry", "account", "debit", "credit", "is_cancelled"),
+			"settlements": rows("Inventory Period Settlement", "cancelled"),
+			"balances": rows("Inventory Period Balance", "opening_value", "carryover_value", "receipt_value",
+				"issue_value", "reval_value", "closing_qty", "closing_value", "settlement"),
+			"log": sorted(frappe.get_all("Comment", filters={"reference_doctype": "Inventory Period",
+				"reference_name": ("in", (pp, cp))}, pluck="name"))}
+
+	frappe.db.savepoint("dr69_rolled_back")
+	try:
+		# one case for each step of the repair: a misrouted leg, a settlement of the OPEN month, a drifted balance
+		leg = pack.std_item("_DR69-RB-LEG")
+		pack.scv_release(leg, prev.year, prev.month, 20)
+		pr = pack.make_pr(leg, wh, 10, 20, posting_date=str(add_days(prev, 2)))
+		frappe.db.sql("""UPDATE `tabGL Entry` SET account = %s WHERE voucher_no = %s AND account = %s""",
+			(other, pr.name, a.stock))
+		settled = pack.std_item("_DR69-RB-SETT")
+		pack.scv_release(settled, today.year, today.month, 10)
+		pack.make_pr(settled, wh, 10, 12)
+		for status in (("SETTLED_FROZEN", "PREV_OPEN_UNSETTLED"), ("PREV_OPEN_UNSETTLED", "OPEN")):
+			frappe.db.set_value("Inventory Period", pp, "status", status[0], update_modified=False)
+			frappe.db.set_value("Inventory Period", cp, "status", status[1], update_modified=False)
+			if status[1] == "PREV_OPEN_UNSETTLED":
+				StdEngine(pack.COMPANY, settled).close_period(year=today.year, month=today.month, sc=10,
+					source=("Inventory Period", cp))
+		drift = pack.std_item("_DR69-RB-DRIFT")
+		pack.scv_release(drift, today.year, today.month, 30)
+		pack.make_pr(drift, wh, 4, 30)
+		frappe.db.set_value("Inventory Period Balance", {"company": pack.COMPANY, "item_code": drift,
+			"period_year": today.year, "period_month": today.month}, "receipt_value", 999, update_modified=False)
+		# the drift it does not mend (it rebuilds standard-cost balances only): what the previous month's gate is
+		# out by, on a moving-average balance, so that the gate reads 0; nothing of it in the open month
+		unmended = frappe.get_doc({"doctype": "Item", "item_code": "_DR69-RB-MAP", "item_name": "_DR69-RB-MAP",
+			"item_group": frappe.db.get_value("Item", leg, "item_group"), "stock_uom": frappe.db.get_value("Item", leg,
+			"stock_uom"), "is_stock_item": 1, "valuation_method": "Periodic Moving Average"}).insert(ignore_permissions=True)
+		for day, value in ((prev, _gates()[pp]), (today, 0)):
+			frappe.flags[KERNEL_FLAG] = True
+			try:
+				frappe.get_doc({"doctype": "Inventory Period Balance", "company": pack.COMPANY, "item_code": unmended.name,
+					"warehouse": wh, "period_year": day.year, "period_month": day.month, "closing_value": value}).insert(
+					ignore_permissions=True)
+			finally:
+				frappe.flags[KERNEL_FLAG] = False
+
+		before, gates = written(), _gates()
+		frappe.db.savepoint("dr69_step_alone")
+		dr69_reconcile_open_periods._transfer_misrouted_stock(pack.COMPANY,
+			[frappe.get_doc("Inventory Period", n) for n in (pp, cp)], {pp: [], cp: []})
+		step_alone = _gates()
+		frappe.db.rollback(save_point="dr69_step_alone")
+		check("17: the case: mending the misrouted receipt takes the previous month from 0 to 200 out, the open "
+			"month from -200 to 0", (gates, step_alone) == ({pp: 0.0, cp: -200.0}, {pp: 200.0, cp: 0.0}), (gates, step_alone))
+		dr69_reconcile_open_periods.execute()
+		after = written()
+		check("17: one month's discrepancy would grow: the company's whole repair is rolled back, nothing is written",
+			after == before, {k: (len(before[k]), len(after[k])) for k in before if before[k] != after[k]})
+	finally:
+		frappe.db.rollback(save_point="dr69_rolled_back")
