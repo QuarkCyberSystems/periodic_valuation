@@ -488,12 +488,66 @@ def _entered_twice(env):
 	check("the standard cost kernel asks the same question", "rows_to_post" in kernel.post_via_std_kernel.__code__.co_names)
 
 
-def _half_posted(env, pair, doctype, rows, **header):
+def _moving_average_lost(env):
+	"""The other direction: the standard cost row came first and the moving
+	average row was lost."""
+	_open_month(env)
+	one = Pair(env, "TM", True)
+	one.post("Purchase Receipt", one.each(100), supplier=pack.SUPPLIER)
+	rows = lambda qty: one.each(qty, rate_m=25, rate_s=25)
+	delivery = _half_posted(env, one, "Delivery Note", rows(30), lost=one.m, customer=pack.CUSTOMER)
+	check("the moving average row of the delivery is lost", (_closing(one.m), _closing(one.s), _ledger([delivery])) == (
+		(100, 1100), (70, 700), {env.stock: -300, env.cogs: 300}), f"{_closing(one.m)} {_closing(one.s)}")
+	delivery.update_stock_ledger()
+	check("entered again, only that row posts", (_closing(one.m), _closing(one.s), _ledger([delivery])) == (
+		(70, 770), (70, 700), {env.stock: -630, env.cogs: 630}), f"{_closing(one.m)} {_closing(one.s)}")
+
+	other = _half_posted(env, one, "Delivery Note", rows(10), lost=one.m, customer=pack.CUSTOMER)
+	frappe.clear_messages()
+	undone = _cancel(other)
+	check("cancelled, its standard cost row is reversed and the moving average item is named", (_closing(one.m), _closing(one.s)) == ((70, 770), (70, 700))
+		and _ledger([other, undone]) == {} and f"never posted {one.m}" in str(frappe.get_message_log()), f"{_closing(one.m)} {_closing(one.s)}")
+
+	whole, = one.post("Delivery Note", rows(5), customer=pack.CUSTOMER)
+	undone = _cancel(whole)
+	held = [(_events(i), _balance(i), _stock_ledger(i)) for i in (one.m, one.s)], _ledger([whole, undone])
+	undone.update_stock_ledger()
+	check("a Cancellation entered twice posts once", held == ([(_events(i), _balance(i), _stock_ledger(i)) for i in (one.m, one.s)], _ledger([whole, undone])))
+
+
+def _strangers(env):
+	"""A Cancellation has the items of its original. One that names another item
+	is refused, also where the original posted nothing of that item's method."""
+	_open_month(env)
+	have, other = Pair(env, "TS", True), Pair(env, "TO", True)
+	for pair in (have, other):
+		pair.post("Purchase Receipt", pair.each(100), supplier=pack.SUPPLIER)
+	for mine, stranger, what in ((have.m, other.s, "a standard cost item on the Cancellation of a moving average issue"),
+			(have.s, other.m, "a moving average item on the Cancellation of a standard cost issue")):
+		issue = frappe.get_doc({"doctype": "Stock Entry", "stock_entry_type": "Material Issue", "company": pack.COMPANY, "items": [
+			{"item_code": mine, "qty": 10, "s_warehouse": env.wh, "expense_account": env.freight}]}).insert(ignore_permissions=True)
+		issue.submit()
+
+		def swapped(doc):
+			doc.items[0].update({"item_code": stranger, "item_name": stranger})
+
+		def added(doc):
+			row = doc.items[0].as_dict()
+			doc.append("items", {**{field: row[field] for field in ("qty", "s_warehouse", "t_warehouse", "expense_account", "uom", "stock_uom",
+				"conversion_factor", "transfer_qty", "cost_center")}, "item_code": stranger})
+
+		for how, edit in (("in place of it", swapped), ("beside it", added)):
+			said = _refusal(lambda edit=edit: _cancel(issue, edit))
+			check(f"{what}, {how}, is refused", "valuation events found" in said, said or "accepted")
+		check(f"{what}: the issue can still be cancelled as it is", _refusal(lambda: _cancel(issue)) == "")
+
+
+def _half_posted(env, pair, doctype, rows, lost=None, **header):
 	"""The document as the kernels left it when the second one stood down."""
 	from periodic_valuation.shared import routing
 
-	real = routing.rows_to_post
-	routing.rows_to_post = lambda doc, entries: [] if entries and entries[0].get("item_code") == pair.s else real(doc, entries)
+	real, lost = routing.rows_to_post, lost or pair.s
+	routing.rows_to_post = lambda doc, entries: [] if entries and entries[0].get("item_code") == lost else real(doc, entries)
 	try:
 		doc, = pair.post(doctype, rows, **header)
 	finally:
@@ -501,4 +555,4 @@ def _half_posted(env, pair, doctype, rows, **header):
 	return doc
 
 
-CASES = (_map_first, _std_first, _charges, _counts, _production, _bundle, _earlier_month, _entered_twice)
+CASES = (_map_first, _std_first, _charges, _counts, _production, _bundle, _earlier_month, _entered_twice, _moving_average_lost, _strangers)

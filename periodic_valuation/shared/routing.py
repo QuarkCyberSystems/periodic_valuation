@@ -67,23 +67,24 @@ def rows_to_post(controller, sl_entries):
 	)
 	if any((event.item_code, event.source_detail_name or "") in rows for event in posted):
 		return []
-	return [] if _never_posted(controller, sl_entries) else sl_entries
+	return [] if _nothing_to_reverse(controller, sl_entries) else sl_entries
 
 
-def _never_posted(controller, sl_entries):
-	"""Is `controller` the Cancellation of a document that posted rows of another
-	method and none of this one's? Said to the user. Anything else that finds
-	nothing to reverse is left to the kernel, which refuses it."""
-	from erpnext.stock.utils import get_valuation_method
-
+def _nothing_to_reverse(controller, sl_entries):
+	"""Is `controller` the Cancellation of a document that has these items and
+	posted none of them, but posted the other method's? The user is told. Anything
+	else that finds nothing to reverse is left to the kernel, which refuses it: a
+	Cancellation naming an item its original never had among them."""
 	original = controller.get("cancellation_against")
 	if not controller.get("is_cancellation") or not original:
 		return False
 	items = {sle.get("item_code") for sle in sl_entries}
 	posted = set(frappe.get_all("Inventory Valuation Event", filters={
 		"source_doctype": controller.doctype, "source_docname": original, "is_cancelled": 0}, pluck="item_code"))
-	method = get_valuation_method(next(iter(items)), controller.get("company"))
-	if not posted or any(get_valuation_method(item, controller.get("company")) == method for item in posted):
+	if not posted or items & posted:
+		return False
+	on_it = {row.get("item_code") for row in frappe.get_doc(controller.doctype, original).get_all_children()}
+	if items - on_it:
 		return False
 	from frappe import _
 
