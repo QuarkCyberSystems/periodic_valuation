@@ -37,6 +37,63 @@ def get_kernel(valuation_method):
 	return frappe.get_attr(path) if path else None
 
 
+def rows_to_post(controller, sl_entries):
+	"""The stock ledger rows of `sl_entries` a kernel posts now, or none.
+
+	A kernel is handed the rows of its own valuation method; the other
+	method's rows of the document belong to the other kernel, and what that
+	one posted is no answer for these.
+
+	A document that is entered twice posts once (DR-17): none, when one of
+	these rows has a valuation event already. A row is told by its item and its
+	document row together. The document row alone is not enough: ERPNext gives
+	every part of a product bundle the row of the bundle, and the parts may be
+	valued by different methods. Both legs of a transfer are one row, and a
+	return, a Cancellation or a production entry names its own rows. One posted
+	row stands for all: a kernel posts its rows in one transaction, and a row
+	may rightly post no event (a count that found no difference).
+
+	A Cancellation of a document this method never posted has nothing to
+	reverse. That is how documents mixing the methods were posted before the
+	kernels asked for their own rows."""
+	if not sl_entries:
+		return []
+	rows = {(sle.get("item_code"), sle.get("voucher_detail_no") or "") for sle in sl_entries}
+	posted = frappe.get_all(
+		"Inventory Valuation Event",
+		filters={"source_doctype": controller.doctype, "source_docname": controller.name, "is_cancelled": 0,
+			"item_code": ("in", list({item for item, _row in rows}))},
+		fields=["item_code", "source_detail_name"],
+	)
+	if any((event.item_code, event.source_detail_name or "") in rows for event in posted):
+		return []
+	return [] if _nothing_to_reverse(controller, sl_entries) else sl_entries
+
+
+def _nothing_to_reverse(controller, sl_entries):
+	"""Is `controller` the Cancellation of a document that has these items and
+	posted none of them, but posted the other method's? The user is told. Anything
+	else that finds nothing to reverse is left to the kernel, which refuses it: a
+	Cancellation naming an item its original never had among them."""
+	original = controller.get("cancellation_against")
+	if not controller.get("is_cancellation") or not original:
+		return False
+	items = {sle.get("item_code") for sle in sl_entries}
+	posted = set(frappe.get_all("Inventory Valuation Event", filters={
+		"source_doctype": controller.doctype, "source_docname": original, "is_cancelled": 0}, pluck="item_code"))
+	if not posted or items & posted:
+		return False
+	on_it = {row.get("item_code") for row in frappe.get_doc(controller.doctype, original).get_all_children()}
+	if items - on_it:
+		return False
+	from frappe import _
+
+	frappe.msgprint(
+		_("{0} never posted {1}, so there is nothing to reverse for it.").format(original, ", ".join(sorted(items))),
+		title=_("Nothing to Reverse"), indicator="orange")
+	return True
+
+
 def get_incoming_rate(args, valuation_method):
 	"""Incoming-rate resolver for kernel-valued items (``valuation_incoming_rate`` hook).
 
