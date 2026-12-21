@@ -575,25 +575,24 @@ def post_via_pma_kernel(controller, sl_entries):
 	is_cancellation = bool(controller.get("is_cancellation"))
 	is_return = bool(controller.get("is_return"))
 
+	_guard_rejected_qty(controller)
+
+	# DR-17 idempotency: a re-entered voucher must not double-post
+	from periodic_valuation.shared.routing import rows_to_post
+
 	# deterministic lock order: sort by scope key then posting date
 	entries = sorted(
-		sl_entries, key=lambda s: (s.get("item_code"), s.get("warehouse") or "", str(s.get("posting_date")))
+		rows_to_post(controller, sl_entries),
+		key=lambda s: (s.get("item_code"), s.get("warehouse") or "", str(s.get("posting_date"))),
 	)
-
-	_guard_rejected_qty(controller)
+	if not entries:
+		return
 
 	if controller.doctype == "Stock Reconciliation":
 		for sle in entries:
 			scope = ScopeState(company, sle.get("item_code"), sle.get("warehouse"))
 			period = assert_posting_allowed(company, sle.get("posting_date"))
 			_post_reconciliation(controller, scope, period, sle)
-		return
-
-	# DR-17 idempotency: a re-entered voucher must not double-post
-	if frappe.db.exists("Inventory Valuation Event", {
-		"source_doctype": controller.doctype, "source_docname": controller.name,
-		"is_cancelled": 0,
-	}):
 		return
 
 	_stamp_document_intent(controller, is_cancellation, is_return)

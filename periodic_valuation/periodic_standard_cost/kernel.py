@@ -51,10 +51,10 @@ def post_via_std_kernel(controller, sl_entries):
 	is_cancellation = bool(controller.get("is_cancellation"))
 
 	# DR-17 idempotency: a re-entered voucher must not double-post
-	if frappe.db.exists("Inventory Valuation Event", {
-		"source_doctype": controller.doctype, "source_docname": controller.name,
-		"is_cancelled": 0,
-	}):
+	from periodic_valuation.shared.routing import rows_to_post
+
+	sl_entries = rows_to_post(controller, sl_entries)
+	if not sl_entries:
 		return
 
 	from periodic_valuation.periodic_moving_average.kernel import _stamp_document_intent
