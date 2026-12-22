@@ -43,6 +43,16 @@ to Stock Received But Not Billed, and neither ever cleared. Now:
      transfer, a capitalization and a repair issue and the reversal's
      receipt (the row's account, TSK-2026-00902), a Purchase Receipt, a
      Delivery Note and its return
+  11 what Project Accounting reads with a project on both rows: actual -120
+     (the bagged's price variance, as a Material Receipt of it reads), the
+     material's 1,800 a source, the product's receipt a credit of 1,800 - as
+     the same repack of moving average items reads, but for the variance;
+     the old rule read +1,680
+  12 the product's row on another cost centre: the row account +18,000 on
+     the material's centre, -18,000 on the product's, zero over the entry
+  13 the two rows on different accounts (typed, or ERPNext's item defaults):
+     each side on its own row's account; the account nets to zero only when
+     the rows share one
 
 Every case is cancelled in its own month too: the pair leaves nothing on any
 account. Savepoint-rolled-back but for the company's masters; run on the
@@ -616,8 +626,10 @@ def _backdated_across_year(env):
 	if now > real:  # core refuses a posting dated after the real day
 		now = getdate(f"{real.year - 1}-01-12")
 	dec, jan = getdate(f"{now.year - 1}-12-01"), getdate(f"{now.year}-01-01")
-	if not frappe.db.exists("Fiscal Year", {"year_start_date": ("<=", dec), "year_end_date": (">=", dec)}):
-		print(f"SKIP 9 across the year end: no fiscal year covers {dec}")
+	# a site without the year has not proved the cross-year postings: that fails, it is not passed over
+	covered = frappe.db.exists("Fiscal Year", {"year_start_date": ("<=", dec), "year_end_date": (">=", dec)})
+	check(f"9 across the year end: a fiscal year covers {dec}, so the case runs", covered, "create it to run the case")
+	if not covered:
 		return
 	for cancelled_in in ("december", "january"):
 		frappe.db.savepoint("repack_by")
@@ -646,6 +658,143 @@ def _backdated_across_year(env):
 				print(f"     {label}, cancelled in {cancelled_in}: bulk {_names(env, _legs(x, bulk))}, bagged {_names(env, _legs(x, bag))}")
 		finally:
 			frappe.db.rollback(save_point="repack_by")
+
+
+def _project_rows(env):
+	"""Project Accounting reads Expense rows carrying the project: a debit is
+	a source line, a credit a standalone credit (D-082) or, from a reversing
+	document, a reversal line of its own naming the line it undoes (D-088).
+
+	With a project on both rows the repack's two sides now read as the same
+	entry of moving average items reads (ERPNext's own posting): the
+	material's 1,800 is a source, the product's receipt a credit of 1,800,
+	and they leave the project nothing. What it keeps is the price variance
+	of receiving the bagged at its standard, -120, the leg every
+	standard-cost receipt on a project carries (PA-028): a Material Receipt
+	of the same 60 at 30 reads -120 too. Under the old rule the material's
+	1,800 stood on the project as cost (COGS) for stock still in the
+	warehouse, and the receipt's credit went to SRBNB, which no project
+	reads: +1,680."""
+	if "project_accounting" not in frappe.get_installed_apps():
+		check("11 a project on the rows: Project Accounting is not installed here, so the case is not run", True)
+		return
+	from project_accounting.settlement.negative import credit_rows
+	from project_accounting.tests.smoke import phase37_undo_set_nets_its_line as pa_smoke
+
+	_this_month(env)
+	pa = pa_smoke._env(env.company)
+
+	def where(gl_entry):
+		account, detail = frappe.db.get_value("GL Entry", gl_entry, ["account", "voucher_detail_no"])
+		return (_names(env, {account: 1}).popitem()[0], frappe.db.get_value("Stock Entry Detail", detail, "item_code"))
+
+	def reads(project):
+		"""(actual, {(account, row's item): offered}, {(account, row's item): credit})"""
+		credits = {}
+		for c in credit_rows(project):
+			key = where(c["name"])
+			credits[key] = flt(credits.get(key, 0) + flt(c["net"]), 2)
+		return (pa_smoke._actual(pa, project), {where(g): flt(v, 2) for g, v in pa_smoke._offered(pa, project).items()}, credits)
+
+	def tagged(project, *rows):
+		return [dict(row, project_accounting=project) for row in rows]
+
+	bulk, bag = _std("_RPA-PJ-BULK", env.c, 30), _std("_RPA-PJ-BAG", env.c, 32)
+	pack.make_pr(bulk, env.wh, 200, 31)
+	project = pa_smoke._project(pa, "repack std")
+	e = _entry(env, "Repack", tagged(project, _out(env, bulk, 60, env.row), _in(env, bag, 60, env.row, is_finished_item=1)))
+	got = reads(project)
+	check("11 a project on both rows: actual -120, the price variance; the material's 1,800 offered as a source; "
+		"the product's receipt a credit of 1,800 on the row account, and the variance's -120",
+		got == (-120, {("row", bulk): 1800}, {("row", bag): -1800, ("ppv", bag): -120}), str(got))
+	x = _cancel(e)
+	got = reads(project)
+	check("11 a project on both rows, cancelled: actual 0; the source stays offered and its reversal is a line of its own "
+		"(D-088), as for every reversed document", got == (0, {("row", bulk): 1800}, {("row", bulk): -1800}), str(got))
+
+	bulk_m, bag_m = _map("_RPA-PJ-BULK-M"), _map("_RPA-PJ-BAG-M")
+	pack.make_pr(bulk_m, env.wh, 100, 30)
+	project_m = pa_smoke._project(pa, "repack map")
+	_entry(env, "Repack", tagged(project_m, _out(env, bulk_m, 60, env.row), _in(env, bag_m, 60, env.row, is_finished_item=1)))
+	got = reads(project_m)
+	check("11 the same repack of moving average items (ERPNext's own posting): actual 0, the same source and credit",
+		got == (0, {("row", bulk_m): 1800}, {("row", bag_m): -1800}), str(got))
+
+	project_r = pa_smoke._project(pa, "receipt std")
+	_entry(env, "Material Receipt", tagged(project_r, _in(env, bag, 60, env.row, basic_rate=30)))
+	got = reads(project_r)
+	check("11 a Material Receipt of the same 60 bagged at 30 on a project: actual -120, the variance's credit, as before",
+		got == (-120, {}, {("ppv", bag): -120}), str(got))
+
+	project_o = pa_smoke._project(pa, "repack old rule")
+	with _old_rule():
+		_entry(env, "Repack", tagged(project_o, _out(env, bulk, 60, env.row), _in(env, bag, 60, env.row, is_finished_item=1)))
+	got = reads(project_o)
+	check("11 the old rule, for the record: actual +1,680, the material's 1,800 on COGS as project cost, the receipt's credit on SRBNB",
+		got == (1680, {("cogs", bulk): 1800}, {("ppv", bag): -120}), str(got))
+
+
+def _by_centre(*docs):
+	"""Net Dr - Cr by (account, cost centre) over the documents."""
+	rows = frappe.db.sql("""SELECT account, cost_center, SUM(debit - credit) FROM `tabGL Entry` WHERE voucher_no IN %s
+		AND is_cancelled = 0 GROUP BY account, cost_center""", (tuple(d.name for d in docs),))
+	return {(account, centre): flt(amount, 2) for account, centre, amount in rows if flt(amount, 2)}
+
+
+def _cost_centres(env):
+	"""The product's row on another cost centre than the material's (as
+	cost_allocation's order hand-over sets it): each side on its own row's
+	cost centre, so the row account nets over the entry, not per centre."""
+	_this_month(env)
+	main = frappe.get_cached_value("Company", env.company, "cost_center")
+	abbr = frappe.get_cached_value("Company", env.company, "abbr")
+	production = f"STD Repack Production - {abbr}"
+	if not frappe.db.exists("Cost Center", production):
+		frappe.get_doc({"doctype": "Cost Center", "cost_center_name": "STD Repack Production", "company": env.company,
+			"parent_cost_center": frappe.db.get_value("Cost Center", {"company": env.company, "is_group": 1})}).insert(ignore_permissions=True)
+	bulk, bag = _std("_RPA-CC-BULK", env.c, 30), _std("_RPA-CC-BAG", env.c, 32)
+	pack.make_pr(bulk, env.wh, 1000, 31)
+	costs = [{"expense_account": env.bagging, "description": "bags and bagging", "amount": 1200}]
+	e = _entry(env, "Repack", [_out(env, bulk, 600, env.row, cost_center=main),
+		_in(env, bag, 600, env.row, is_finished_item=1, cost_center=production)], additional_costs=costs)
+	want = {(env.row, main): 18000, (env.stock, main): -18000, (env.stock, production): 19200, (env.row, production): -18000,
+		(env.bagging, production): -1200}
+	got = _by_centre(e)
+	check("12 the product on another cost centre: the row account +18,000 on the material's centre and -18,000 on the product's "
+		"(-19,200 received, +1,200 of ERPNext's bagging leg); stock and bagging on their own rows' centres", got == want, str(got))
+	check("12 ... and the row account nets to zero over the entry", _ledger(e).get(env.row) is None, str(_names(env, _ledger(e))))
+	x = _cancel(e)
+	check("12 cancelled in its month: nothing left on any account and cost centre", _by_centre(e, x) == {}, str(_by_centre(e, x)))
+
+
+def _different_accounts(env):
+	"""The two rows of a repack carry different accounts: each side on its
+	own row's account, as ERPNext and the moving average kernel post it. A
+	repack's account nets to zero only when its rows share one."""
+	_this_month(env)
+	bulk, bag = _std("_RPA-DA-BULK", env.c, 30), _std("_RPA-DA-BAG", env.c, 32)
+	other = pack.make_acc("STD Repack Difference B", "Expense")
+	pack.make_pr(bulk, env.wh, 200, 31)
+	e = _entry(env, "Repack", [_out(env, bulk, 60, env.row), _in(env, bag, 60, other, is_finished_item=1)])
+	got = _ledger(e)
+	check("13 two typed accounts: Dr the material's row account 1,800, Cr the product's 1,800, Stock +120, PPV -120",
+		got == {env.row: 1800, other: -1800, env.stock: 120, env.ppv: -120}, str(_names(env, got)))
+	_pair_leaves_nothing(env, "13 two typed accounts, cancelled in its month", e, _cancel(e))
+
+	# no account typed: ERPNext fills each row with its own item's default expense account
+	accounts = {}
+	for item, name in ((bulk, "STD Bulk Expense"), (bag, "STD Bagged Expense")):
+		accounts[item] = pack.make_acc(name, "Expense")
+		doc = frappe.get_doc("Item", item)
+		doc.set("item_defaults", [{"company": env.company, "default_warehouse": env.wh, "expense_account": accounts[item]}])
+		doc.save(ignore_permissions=True)
+	d = _entry(env, "Repack", [_out(env, bulk, 60), _in(env, bag, 60, is_finished_item=1)])
+	check("13 no account typed: ERPNext fills each row with its item's default expense account",
+		[r.expense_account for r in d.items] == [accounts[bulk], accounts[bag]], str([r.expense_account for r in d.items]))
+	got = _ledger(d)
+	check("13 ... and each side posts there: Dr the bulk's 1,800, Cr the bagged's 1,800",
+		got == {accounts[bulk]: 1800, accounts[bag]: -1800, env.stock: 120, env.ppv: -120}, str(got))
+	_pair_leaves_nothing(env, "13 item default accounts, cancelled in its month", d, _cancel(d))
 
 
 def _unchanged(env):
@@ -683,4 +832,5 @@ def _unchanged(env):
 
 
 CASES = (_repack_same_month, _additional_costs, _disassemble, _production, _consumption, _mixed, _later_month,
-	_next_month_each, _old_rule_cancelled, _backdated, _backdated_across_year, _unchanged)
+	_next_month_each, _old_rule_cancelled, _backdated, _backdated_across_year, _unchanged, _project_rows, _cost_centres,
+	_different_accounts)
