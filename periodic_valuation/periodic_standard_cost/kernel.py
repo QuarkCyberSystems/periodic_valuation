@@ -667,8 +667,9 @@ def _row_offset_account(controller, sle):
 
 	A Material Issue, a Material Receipt, a transfer and every other
 	document keep the default, as signed. A Cancellation never asks: it
-	mirrors the GL of the rows it undoes, so an entry keeps the accounts it
-	was posted with."""
+	reverses what the rows it undoes posted, account by account (the exact
+	reversal mirrors their GL; SR - Future, DR-74, reads the issue's account
+	from it), so an entry keeps the accounts it was posted with."""
 	if controller.doctype != "Stock Entry" or not (
 			controller.get("asset_capitalization") or controller.get("asset_repair")
 			or controller.get("purpose") in ROW_ACCOUNT_PURPOSES):
