@@ -660,9 +660,12 @@ def _row_offset_account(controller, sle):
 	  returns the materials on a reversal (TSK-2026-00902, Vivek 12/10/2026,
 	  the narrow version);
 	- of a purpose in ROW_ACCOUNT_PURPOSES, both sides (DR-80, Vivek
-	  22/12/2026, extending TSK-2026-00902): the entry's account takes what
-	  went in and gives what came out, so it nets to zero as ERPNext's own
-	  posting does. What ERPNext leaves on it stays: a disassembly's
+	  22/12/2026, extending TSK-2026-00902), each on its own row's account
+	  and cost centre, as ERPNext's own posting does. Where the rows share
+	  one account it takes what went in and gives what came out and nets to
+	  zero over the entry; rows on two accounts (ERPNext fills each with its
+	  item's default when none is typed) keep the issue on one and the
+	  receipt on the other. What ERPNext leaves stays: a disassembly's
 	  difference between the product and its parts.
 
 	A Material Issue, a Material Receipt, a transfer and every other
