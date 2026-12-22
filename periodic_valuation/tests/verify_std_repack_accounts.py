@@ -456,10 +456,11 @@ def _later_month(env):
 			tag = "settled" if settle else "open"
 			label = f"7 cancelled in the next month, the first {'settled' if settle else 'not settled'}"
 			bulk, bag, e, x = _posted_last_month(env, "L" + tag[0].upper(), settle=settle)
-			# a receipt reversed into a settled month also moves that settlement's shares (Sett - Delta)
+			# DR-79 (2): a document reversed into a settled month leaves stock alone; the settlement's consumption
+			# share is worked out again through price variance. The bagged was not consumed in that month, so
+			# its share does not move and nothing but its mirror posts (no Sett - Delta, no settlement LC row)
 			check(f"{label}: the bulk comes back as SR - Future (DR-74), the bagged is mirrored",
-				(_trans(x, bulk), _trans(x, bag)) == (["SR - Future"], ["Rec", "Sett - Delta"] if settle else ["Rec"]),
-				f"{_trans(x, bulk)} {_trans(x, bag)}")
+				(_trans(x, bulk), _trans(x, bag)) == (["SR - Future"], ["Rec"]), f"{_trans(x, bulk)} {_trans(x, bag)}")
 			check(f"{label}: the bulk's expense comes back from the row account, 1,800", _legs(x, bulk).get(env.row) == -1800,
 				str(_names(env, _legs(x, bulk))))
 			check(f"{label}: the bagged's offset is mirrored to the row account, 1,800", _legs(x, bag).get(env.row) == 1800,
