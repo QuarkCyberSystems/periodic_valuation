@@ -37,7 +37,8 @@ to Stock Received But Not Billed, and neither ever cleared. Now:
   9  backdated into the previous open month: Issue (BD) / REC (BD) on the
      row account, their bridges (Issue (BD) - Rev on COGS Adjustment, REC
      (BD) - Rev on the Revaluation Reserve) as every backdate's; cancelled
-     in either month nothing is left on any account
+     in either month nothing is left on any account. Across the year end:
+     Issue (BY) / REC (BY) on the row account, both bridges on the Reserve
   10 unchanged: Material Issue (COGS), Material Receipt (SRBNB), a
      transfer, a capitalization and a repair issue and the reversal's
      receipt (the row's account, TSK-2026-00902), a Purchase Receipt, a
@@ -607,6 +608,46 @@ def _backdated(env):
 			frappe.db.rollback(save_point="repack_backdated")
 
 
+def _backdated_across_year(env):
+	"""The same across the year end: December previous-open, January the
+	current period, the clock on 12 January (verify_std_year_crossing's)."""
+	real = getdate(nowdate())
+	now = getdate(f"{real.year}-01-12")
+	if now > real:  # core refuses a posting dated after the real day
+		now = getdate(f"{real.year - 1}-01-12")
+	dec, jan = getdate(f"{now.year - 1}-12-01"), getdate(f"{now.year}-01-01")
+	if not frappe.db.exists("Fiscal Year", {"year_start_date": ("<=", dec), "year_end_date": (">=", dec)}):
+		print(f"SKIP 9 across the year end: no fiscal year covers {dec}")
+		return
+	for cancelled_in in ("december", "january"):
+		frappe.db.savepoint("repack_by")
+		try:
+			label = "9 backdated across the year end"
+			with at(now):
+				pack.freeze_open_periods()
+				pack.make_period(dec.year, 12, "PREV_OPEN_UNSETTLED")
+				pack.make_period(jan.year, 1, "OPEN")
+				bulk, bag = _std("_RPA-BY-BULK", dec, 30), _std("_RPA-BY-BAG", dec, 32)
+				pack.make_pr(bulk, env.wh, 100, 31, posting_date=str(add_days(dec, 4)))
+				pack.scv_release(bulk, jan.year, jan.month, 31)
+				pack.scv_release(bag, jan.year, jan.month, 33)
+				e = _repack(env, bulk, bag, 60, day=add_days(dec, 14))
+				check(f"{label}: Issue (BY) and REC (BY), each with its bridge", (_trans(e, bulk), _trans(e, bag)) == (
+					["Issue (BY)", "Issue (BY) - Rev"], ["REC (BY)", "REC (BY) - Rev"]), f"{_trans(e, bulk)} {_trans(e, bag)}")
+				_is(env, f"{label}: the issue at December's 30", _legs(e, bulk, "Issue (BY)"), {"row": 1800, "stock": -1800})
+				_is(env, f"{label}: the receipt at December's 32 from 1,800", _legs(e, bag, "REC (BY)"),
+					{"stock": 1920, "ppv": -120, "row": -1800})
+				_is(env, f"{label}: the issue's bridge, 60 x (31 - 30), to the Revaluation Reserve (last year's expense is closed)",
+					_legs(e, bulk, "Issue (BY) - Rev"), {"reserve": 60, "stock": -60})
+				_is(env, f"{label}: the receipt's bridge, 60 x (33 - 32), to the Revaluation Reserve", _legs(e, bag, "REC (BY) - Rev"),
+					{"stock": 60, "reserve": -60})
+				x = _cancel(e, add_days(dec, 20) if cancelled_in == "december" else now)
+				_pair_leaves_nothing(env, f"{label}, cancelled in {cancelled_in}", e, x)
+				print(f"     {label}, cancelled in {cancelled_in}: bulk {_names(env, _legs(x, bulk))}, bagged {_names(env, _legs(x, bag))}")
+		finally:
+			frappe.db.rollback(save_point="repack_by")
+
+
 def _unchanged(env):
 	"""Everything else keeps the signed design's offsets."""
 	from erpnext.controllers.sales_and_purchase_return import make_return_doc
@@ -642,4 +683,4 @@ def _unchanged(env):
 
 
 CASES = (_repack_same_month, _additional_costs, _disassemble, _production, _consumption, _mixed, _later_month,
-	_next_month_each, _old_rule_cancelled, _backdated, _unchanged)
+	_next_month_each, _old_rule_cancelled, _backdated, _backdated_across_year, _unchanged)
