@@ -29,7 +29,8 @@ to Stock Received But Not Billed, and neither ever cleared. Now:
      each method posts its own rows on the row account, both directions
   7  cancelled in a later month: the issue comes back as SR - Future
      (DR-74), the receipt is mirrored; with the first month unsettled and
-     settled
+     settled. Cases 2 to 6 the same, their first month settled: every
+     account they offset on nets to zero, COGS and SRBNB never touched
   8  an entry posted under the old rule and cancelled after the change: it
      cancels to zero on COGS and SRBNB, the accounts it posted to, in the
      same month and in a later one, settled
@@ -461,6 +462,89 @@ def _later_month(env):
 			frappe.db.rollback(save_point="repack_later")
 
 
+def _next_month_each(env):
+	"""Cases 2 to 6 made in the previous month, that month settled, and
+	cancelled in the current one: every account the entries offset on nets
+	to zero, COGS and SRBNB are never touched, the quantities come back."""
+	costs = [{"expense_account": env.bagging, "description": "bags and bagging", "amount": 1200}]
+
+	def additional(month, day):
+		bulk, bag = _std("_RPA-N2-BULK", month, 30), _std("_RPA-N2-BAG", month, 32)
+		pack.make_pr(bulk, env.wh, 1000, 31, posting_date=str(add_days(month, 1)))
+		before = {bulk: _qty(bulk), bag: _qty(bag)}
+		return [_repack(env, bulk, bag, 600, day=day, additional_costs=costs)], before
+
+	def disassemble(month, day):
+		bag, bulk = _std("_RPA-N3-BAG", month, 32), _std("_RPA-N3-BULK", month, 30)
+		pack.make_pr(bag, env.wh, 100, 33, posting_date=str(add_days(month, 1)))
+		pack.make_pr(bulk, env.wh, 10, 30, posting_date=str(add_days(month, 1)))
+		before = {bulk: _qty(bulk), bag: _qty(bag)}
+		return [_entry(env, "Disassemble", [_out(env, bag, 60, env.row, is_finished_item=1), _in(env, bulk, 58, env.row)], day,
+			fg_completed_qty=60)], before
+
+	def manufacture(month, day):
+		rm, fg = _std("_RPA-N4-RM", month, 10), _std("_RPA-N4-FG", month, 25)
+		pack.make_pr(rm, env.wh, 100, 11, posting_date=str(add_days(month, 1)))
+		before = {rm: _qty(rm), fg: _qty(fg)}
+		return [_from_order(_order(env, fg, [(rm, 2)], 10, skip_transfer=1), "Manufacture", 10)], before
+
+	def consumption(month, day):
+		frappe.db.set_single_value("Manufacturing Settings", "material_consumption", 1)
+		frappe.db.set_single_value("Manufacturing Settings", "get_rm_cost_from_consumption_entry", 1)
+		rm, fg = _std("_RPA-N5-RM", month, 10), _std("_RPA-N5-FG", month, 25)
+		pack.make_pr(rm, env.wh, 100, 11, posting_date=str(add_days(month, 1)))
+		before = {rm: _qty(rm), fg: _qty(fg)}
+		order = _order(env, fg, [(rm, 2)], 4, skip_transfer=0)
+		_from_order(order, "Material Transfer for Manufacture", 4)
+		return [_from_order(order, "Material Consumption for Manufacture", 4), _from_order(order, "Manufacture", 4)], before
+
+	def mixed(month, day):
+		bulk_m, bag_s = _map("_RPA-N6-BULK-M"), _std("_RPA-N6-BAG-S", month, 32)
+		bulk_s, bag_m = _std("_RPA-N6-BULK-S", month, 30), _map("_RPA-N6-BAG-M")
+		pack.make_pr(bulk_m, env.wh, 100, 29.5, posting_date=str(add_days(month, 1)))
+		pack.make_pr(bulk_s, env.wh, 100, 31, posting_date=str(add_days(month, 1)))
+		before = {i: _qty(i) for i in (bulk_m, bag_s, bulk_s, bag_m)}
+		return [_repack(env, bulk_m, bag_s, 60, day=day), _repack(env, bulk_s, bag_m, 60, day=day)], before
+
+	for label, post, accounts in (("2 additional costs", additional, ("row", "bagging")), ("3 disassemble", disassemble, ("row",)),
+			("4 manufacture", manufacture, ("stock_adj",)), ("5 consumption and manufacture", consumption, ("stock_adj",)),
+			("6 moving average and standard cost", mixed, ("row",))):
+		_cancelled_next_month(env, label, post, accounts)
+
+
+def _cancelled_next_month(env, label, post, accounts):
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine, get_active_standard_cost
+
+	frappe.db.savepoint("repack_next")
+	try:
+		_last_month_open(env)
+		with at(add_days(env.b, 9)):
+			docs, before = post(env.b, add_days(env.b, 3))
+		_next_month(env)
+		period = frappe.db.get_value("Inventory Period", {"company": env.company, "period_year": env.b.year,
+			"period_month": env.b.month})
+		settled = []
+		for item in before:
+			engine = StdEngine(env.company, item)
+			if frappe.get_cached_value("Item", item, "valuation_method") == STD and engine.needs_settlement(env.b.year, env.b.month):
+				sc = get_active_standard_cost(env.company, item, None, frappe.utils.get_last_day(env.b)).standard_cost
+				engine.close_period(year=env.b.year, month=env.b.month, sc=sc, source=("Inventory Period", period))
+				settled.append(item)
+		with at(add_days(env.c, 9)):
+			undone = [_cancel(d, add_days(env.c, 8)) for d in reversed(docs)]
+		everything = docs + undone
+		label = f"{label}, cancelled in the next month, the first settled ({len(settled)} items)"
+		for account in accounts:
+			d, c = _gross(env[account], *everything)
+			check(f"{label}: {account} nets to zero ({d:,.2f} each way)", d == c and d > 0, f"{d} {c}")
+		check(f"{label}: COGS and SRBNB never touched", _gross(env.cogs, *everything) == _gross(env.grir, *everything) == (0, 0),
+			f"cogs {_gross(env.cogs, *everything)} grir {_gross(env.grir, *everything)}")
+		check(f"{label}: the quantities come back", {i: _qty(i) for i in before} == before, f"{ {i: _qty(i) for i in before} } {before}")
+		print(f"     {label}: the Cancellations post {_names(env, _ledger(*undone))}")
+	finally:
+		frappe.db.rollback(save_point="repack_next")
+
+
 def _old_rule_cancelled(env):
 	"""An entry posted before the change keeps its accounts when it is cancelled after it."""
 	_this_month(env)
@@ -558,4 +642,4 @@ def _unchanged(env):
 
 
 CASES = (_repack_same_month, _additional_costs, _disassemble, _production, _consumption, _mixed, _later_month,
-	_old_rule_cancelled, _backdated, _unchanged)
+	_next_month_each, _old_rule_cancelled, _backdated, _unchanged)
