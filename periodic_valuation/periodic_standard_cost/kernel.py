@@ -117,14 +117,14 @@ def _post_entry(controller, sle, is_return):
 		engine.post(trans=trans, posting_date=posting_date, qty=qty, sc=sc, ac=ac,
 			source=source, cost_version=scv.name,
 			exchange_rate_at_receipt=fx_rate if fx_rate and fx_rate != 1 else None,
-			offset_account=_asset_issue_account(controller, sle))
+			offset_account=_row_offset_account(controller, sle))
 		value = r2(qty * sc)
 		companion = (trans, qty)
 	elif qty < 0 and not is_return:
 		_block_negative_stock(engine, -qty, on=posting_date)
 		trans = "Issue (BY)" if (cross_month and cross_fy) else ("Issue (BD)" if cross_month else "Iss")
 		engine.post(trans=trans, posting_date=posting_date, qty=-qty, sc=sc,
-			source=source, cost_version=scv.name, offset_account=_asset_issue_account(controller, sle))
+			source=source, cost_version=scv.name, offset_account=_row_offset_account(controller, sle))
 		value = r2(qty * sc)
 		companion = (trans, -qty)
 	elif is_return and qty < 0:
@@ -641,16 +641,37 @@ def split_opening_at_period_open(scope, ipb_name, period):
 	}, update_modified=False)
 
 
-def _asset_issue_account(controller, sle):
-	"""A movement raised by an Asset Capitalization or an Asset Repair offsets
-	stock against its row's account - the account the asset side's journal
-	clears (TSK-2026-00902, Vivek 12/10/2026, the narrow version): the issue
-	instead of Cost of Goods Sold, and the receipt that returns the materials
-	on a reversal instead of Stock Received But Not Billed. Every other
-	standard-cost movement keeps its default offset per the client STD
-	design; None leaves it there."""
+# Stock Entry purposes that make stock of other stock (DR-80): a repack, a
+# disassembly, and the production entries of a Work Order ERPNext costs itself
+ROW_ACCOUNT_PURPOSES = ("Repack", "Disassemble", "Manufacture", "Material Consumption for Manufacture")
+
+
+def _row_offset_account(controller, sle):
+	"""The account a standard-cost issue or receipt offsets stock against
+	where it is not the client STD design's default (§5.3: an issue against
+	Cost of Goods Sold, a receipt against Stock Received But Not Billed).
+	None leaves the default.
+
+	It is the account on the document's row, by the lookup the moving
+	average kernel uses (shared.accounts.voucher_expense_account), for a
+	Stock Entry
+	- raised by an Asset Capitalization or an Asset Repair: the account the
+	  asset side's journal clears, for the issue and for the receipt that
+	  returns the materials on a reversal (TSK-2026-00902, Vivek 12/10/2026,
+	  the narrow version);
+	- of a purpose in ROW_ACCOUNT_PURPOSES, both sides (DR-80, Vivek
+	  22/12/2026, extending TSK-2026-00902): the entry's account takes what
+	  went in and gives what came out, so it nets to zero as ERPNext's own
+	  posting does. What ERPNext leaves on it stays: a disassembly's
+	  difference between the product and its parts.
+
+	A Material Issue, a Material Receipt, a transfer and every other
+	document keep the default, as signed. A Cancellation never asks: it
+	mirrors the GL of the rows it undoes, so an entry keeps the accounts it
+	was posted with."""
 	if controller.doctype != "Stock Entry" or not (
-			controller.get("asset_capitalization") or controller.get("asset_repair")):
+			controller.get("asset_capitalization") or controller.get("asset_repair")
+			or controller.get("purpose") in ROW_ACCOUNT_PURPOSES):
 		return None
 	from periodic_valuation.shared.accounts import voucher_expense_account
 
