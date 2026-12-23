@@ -229,34 +229,25 @@ def sync_previous_period_returns(engine):
 		order_by="creation asc")
 	if not returns:
 		return
-	# what undoes them, in whole or in part (a Cancellation of the return
-	# that takes back part of it, D-123 amendment)
-	undone = {}
-	for m in frappe.get_all("Inventory Valuation Event", filters={
-			**engine._scope_filters(), "reversal_of": ("in", [r.name for r in returns]), "is_cancelled": 0},
-			fields=["reversal_of", "qty_adj", "total_ac"]):
-		undone.setdefault(m.reversal_of, []).append(m)
+	reversed_ = set(frappe.get_all("Inventory Valuation Event", filters={
+		**engine._scope_filters(), "reversal_of": ("in", [r.name for r in returns])}, pluck="reversal_of"))
 	a = engine.accounts()
 	for sr in returns:
-		# the quantity still standing, and what its expense was brought to so
-		# far: the return's own amount, its Rev Fut-Re rows, and what undid
-		# part of either
-		qty = flt(flt(sr.qty_adj) + sum(flt(m.qty_adj) for m in undone.get(sr.name, ())), 6)
-		if qty <= 0:
+		# a return is taken back whole or not at all (cancellation.py), so an
+		# SR - Future reversed at all no longer stands
+		if sr.name in reversed_:
 			continue
+		qty = flt(sr.qty_adj)
 		orig = frappe.get_doc("Inventory Valuation Event", sr.reference_receipt_event)
 		cost, _posted = historical_unit_cost(engine, orig)
-		adjusted = frappe.get_all("Inventory Valuation Event", filters={
-			**engine._scope_filters(), "std_trans": REV_FUTURE, "settlement_ref": sr.name,
-			"reversal_of": ("is", "not set"), "is_cancelled": 0}, pluck="name")
-		booked = flt(sr.total_ac) + sum(flt(m.total_ac) for m in undone.get(sr.name, ()))
-		if adjusted:
-			booked += flt(frappe.db.sql("""SELECT COALESCE(SUM(total_ac), 0) FROM `tabInventory Valuation Event`
-				WHERE is_cancelled = 0 AND (name IN %(rows)s OR reversal_of IN %(rows)s)""",
-				{"rows": adjusted})[0][0])
-		# the standing quantity at the issue's cost, rounded once, less what is
-		# booked so far (it multiplied the change of a unit cost rounded to the
-		# cent, W11 F2)
+		# what its expense was brought to so far: the return's own amount and
+		# its Rev Fut-Re rows
+		booked = flt(sr.total_ac) + flt(frappe.db.sql("""SELECT COALESCE(SUM(total_ac), 0)
+			FROM `tabInventory Valuation Event` WHERE std_trans = %s AND settlement_ref = %s
+			AND COALESCE(reversal_of, '') = '' AND is_cancelled = 0""", (REV_FUTURE, sr.name))[0][0])
+		# the quantity at the issue's cost, rounded once, less what is booked
+		# so far (it multiplied the change of a unit cost rounded to the cent,
+		# W11 F2)
 		amount = r2(r2(qty * cost) - booked)
 		applied = flt(booked / qty, 6)
 		if not amount:

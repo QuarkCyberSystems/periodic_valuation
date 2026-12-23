@@ -352,9 +352,9 @@ def _post_cancellation_std(controller, engine, sle, period):
 		frappe.throw(_("Cancellation document must reference the original via Cancellation Against."))
 	detail = sle.get("voucher_detail_no")
 	# the original's row this row takes back, paired as the quantity check
-	# pairs it (cancellation.original_rows): by its link, else by item, place
-	# and what is left
-	from periodic_valuation.periodic_moving_average.cancellation import event_taken, original_row_of
+	# pairs it (cancellation.original_rows): by its link, else the row at its
+	# own place
+	from periodic_valuation.periodic_moving_average.cancellation import note_taken, original_row_of, taken_of
 
 	orig_detail = original_row_of(controller, detail)
 	row = next((x for x in controller.get("items") or [] if x.name == detail), None)
@@ -407,10 +407,13 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# Cancellations; a whole row is share 1, before 0, and posts as always.
 	whole = max((abs(flt(r.qty_adj)) for r in primaries), default=0.0)
 	want = abs(flt(sle.get("actual_qty")))
-	taken = event_taken(max(primaries, key=lambda r: abs(flt(r.qty_adj)))) if whole else None
+	primary = max(primaries, key=lambda r: abs(flt(r.qty_adj))) if whole else None
+	taken = taken_of(controller, primary.name) if primary else None
 	before = taken.mirrored if taken else 0.0
 	share = 1.0
-	if whole and want and (before or flt(want - whole, 6) != 0):
+	# anything taken back before - an exact part, or an SR - Future part of an
+	# issue of an earlier period - makes this a part (W11 review S-2)
+	if whole and want and (taken.share or flt(want - whole, 6) != 0):
 		share = want / whole
 		if flt(want - whole * (1 - taken.share), 6) > 0:
 			# the document's own check (cancellation.validate_cancellation_quantities)
@@ -448,6 +451,7 @@ def _post_cancellation_std(controller, engine, sle, period):
 		# takes back at most what is left (validate_cancellation_quantities)
 		post_previous_period_return(controller, engine, sle, period, orig,
 			abs(flt(orig.qty_adj)) if share == 1 else want, cd, source)
+		note_taken(controller, orig.name, share, mirrored=False)
 		return
 
 	# a cancellation that takes quantity out - a receipt's, a sales return's -
@@ -480,6 +484,8 @@ def _post_cancellation_std(controller, engine, sle, period):
 		correct_settled=False, share=share, before=before) for r in others]
 	engine.correct_settled_consumption(orig_rows, source, cd, share=share, before=before)
 	mirror = mirror or (other_mirrors[0] if other_mirrors else None)
+	for r in orig_rows:
+		note_taken(controller, r.name, share)
 
 	qty = -sum(flt(r.qty_adj) for r in orig_rows) if share == 1 else sum(flt(m.qty_adj) for m in primary_mirrors)
 	mirror_period = get_period(engine.company, mirror.posting_date) or period

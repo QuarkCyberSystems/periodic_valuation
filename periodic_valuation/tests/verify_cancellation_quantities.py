@@ -1,29 +1,46 @@
-"""What a Cancellation takes back (W11 F2, F3, F4; D-123 amendment; DR-74). Run:
+"""What a Cancellation takes back (W11 F2, F3, F4 and the chief review of
+23/12/2026; D-123 amendment; DR-74). Run:
 env/bin/python run_suite.py <site> periodic_valuation.tests.verify_cancellation_quantities.run
 
-F3  a Cancellation row takes back at most what of its original row is still
-    unreversed, refused at save (before anything posts) with the row, the
-    original and what is left named - moving average and standard cost, for
-    a Stock Entry, a Delivery Note, a Purchase Receipt and the Cancellation
-    of a return. What is left is read from the events the earlier
-    Cancellations posted: the UAT history of MAT-STE-2026-00023 (row 300 of
-    an issue of 500, its value reversed in full) leaves nothing, and a
-    standard cost Cancellation that reversed the whole issue while its row
-    says 3 leaves nothing.
-F4  a standard cost Cancellation takes back its row's quantity: 3 of an
-    issue of 4 in the issue's month, in a later month (settled and not), a
-    second Cancellation takes the last 1, a third is refused; a receipt taken
-    back in two parts in a later settled month posts what one whole
-    Cancellation posts. Parts are rounded so they add up (three thirds).
-    A moving average Cancellation in part keeps quantity, value, stock ledger
-    and GL in step (the shape of MAT-STE-2026-00023 cannot be made again).
+A Cancellation is the exact mirror of its original, but for the D-123
+amendment: a Stock Entry of no Work Order may be taken back in part.
+
+F3  a row takes back at most what of its original row is still unreversed,
+    refused at save (before anything posts) with the row, the original and
+    what is left named - both methods: Stock Entry, Delivery Note, Purchase
+    Receipt, Sales and Purchase Invoice, the Cancellation of a return. What is
+    left is read from the events earlier Cancellations posted: the UAT history
+    of MAT-STE-2026-00023 (row 300 of an issue of 500, its value reversed in
+    full; read on both UAT sites 23/12/2026) and a standard cost Cancellation
+    that reversed the whole issue while its row says 3 leave nothing.
+S-3 every other document is taken back whole or refused at save, in words
+    that say how a part is taken back (a return, a credit or debit note); so
+    is a Stock Entry carrying Additional Costs. A Stock Entry's row is the
+    original's row in its own place (the platform and project_accounting read
+    it by idx); renumbered into another's place it is refused.
+F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
+    of an issue of 4 in the issue's month, in a later month (settled and not),
+    a second takes the last 1, a third is refused; with part of an issue back
+    as SR - Future, more than is left is refused by the kernel too (S-2).
+    Parts post what one whole Cancellation posts, by account, stock ledger,
+    balance and Bin: a receipt of a settled month, a company-scope transfer, a
+    year-to-date issue, an issue and a receipt whose cost changed since (today
+    and backdated); moving average: a backdated issue with its day-1
+    companion, an issue cancelled in its own previous month (DR-75), thirds to
+    the cent in GL, events and stock ledger (M-1). The further draft is built
+    from the original's rows and keeps each row's own rate (S-1, M-2).
+S-8 a receipt with a rejected quantity is refused in words that say so.
 F2  DR-74 recovers at the issue's unrounded cost (handoff A46): 1,155 / 9 =
     128.3333 a unit, 2 of 5 returned recover 256.67 and 385.00 stays - by a
     Cancellation of the issue of 2, and by a sale returned +2, +1 and -1,
-    settled before the returns or after them (Rev Fut-Re), with a return
-    taken back in part.
+    settled before the returns or after them (Rev Fut-Re).
 A whole Cancellation posts what it always posted (its figures are checked
 here; the existing cancellation suites hold the rest).
+
+Not here: a Subcontracting Receipt. Its validate row is the same check, but
+the kernels refuse a Subcontracting Receipt of a periodic-valuation item for
+both methods ("not supported in this release"), so no such Cancellation can
+post, and this bench has no subcontracting fixture.
 
 Every case rolls back to its own savepoint; run on a throwaway site.
 """
@@ -207,11 +224,16 @@ def _moving_average():
 	_case(_map_stock_entry, env)
 	_case(_map_thirds, env)
 	_case(_map_two_rows, env)
+	_case(_map_rate_of_own_row, env)
 	_case(_map_transfer_parts, env)
 	_case(_map_delivery, env)
 	_case(_map_receipt, env)
+	_case(_map_invoices, env)
+	_case(_map_additional_costs, env)
 	_case(_map_un_return, env)
 	_case(_map_uat_history, env)
+	_case(_map_backdated_parts, env)
+	_case(_map_previous_month_parts, env)
 
 
 def _map_pr(env, item, qty, rate):
@@ -302,40 +324,89 @@ def _map_thirds(env):
 		parts.append(_save_submit(_set_qty(_make("Stock Entry", issue.name), 1)).name)
 	legs = [_gl(p).get(stock, 0) for p in parts]
 	events = [flt(_ives(p)[0].value_delta) for p in parts]
-	check(f"MAP thirds: three thirds of {whole} add up to it on GL and on the events",
+	sles = [_sle(p)[0][1] for p in parts]
+	check(f"MAP thirds: three thirds of {whole} add up to it on GL, on the events and in the stock ledger",
 		flt(sum(legs), 2) == whole and flt(sum(events), 2) == whole
-		and all(abs(x - whole / 3) < 0.01 for x in legs) and legs == events, (whole, legs, events))
-	check("MAP thirds: the issue and its three Cancellations net to nothing", _gl(issue.name, *parts) == {},
-		_gl(issue.name, *parts))
+		and all(abs(x - whole / 3) < 0.01 for x in legs) and legs == events == sles, (whole, legs, events, sles))
+	check("MAP thirds: the issue and its three Cancellations net to nothing in GL and stock ledger",
+		_gl(issue.name, *parts) == {} and flt(sum(v for n in (issue.name, *parts) for _q, v in _sle(n)), 2) == 0,
+		(_gl(issue.name, *parts), [_sle(n) for n in (issue.name, *parts)]))
 
 
 def _map_two_rows(env):
-	"""Rows pair by what they take back, not by position: a Cancellation
-	that left out the first of two rows of one item takes back the second,
-	and the next one the first."""
-	it = env.item("_CQ-MAP-ROWS")
-	_map_pr(env, it, 20, 10)
-	issue = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
-		"posting_date": nowdate(), "set_posting_time": 1,
-		"items": [{"item_code": it, "qty": q, "s_warehouse": env.wh} for q in (1, 2)]})
-	issue.insert(ignore_permissions=True)
-	issue.submit()
+	"""A Cancellation row is the original's row in its own place (the
+	platform's Additional Costs share and project_accounting's reversal
+	lines read it by idx): one that leaves out the first of two rows of one
+	item takes back the second; renumbered into the first's place it is
+	refused. And the further draft is built from the original's rows (W11
+	review S-1): rows 4 and 6, the first taken whole with 2 of the second,
+	leave 4 of the second, which Create Cancellation offers and posts."""
+	def entry(qtys):
+		it = env.item("_CQ-MAP-ROWS")
+		_map_pr(env, it, 20, 10)
+		doc = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
+			"posting_date": nowdate(), "set_posting_time": 1,
+			"items": [{"item_code": it, "qty": q, "s_warehouse": env.wh} for q in qtys]})
+		doc.insert(ignore_permissions=True)
+		doc.submit()
+		return it, doc
+
+	it, issue = entry((1, 2))
 	c = _make("Stock Entry", issue.name)
 	c.items = [c.items[1]]
-	c.items[0].idx = 1
+	renumbered = frappe.copy_doc(c)
+	renumbered.is_cancellation, renumbered.cancellation_against = 1, issue.name
+	renumbered.items[0].idx = 1
+	ok, msg = _refused(lambda: renumbered.insert(ignore_permissions=True), "row 1 of")
+	check("MAP rows: the second row renumbered into the first's place is refused at save", ok, msg)
 	_save_submit(c)
 	second = _ives(c.name)
-	check("MAP rows: a Cancellation of the second row only (as row 1) takes back that row's 2",
+	check("MAP rows: a Cancellation of the second row only (in its place) takes back that row's 2",
 		_sle(c.name) == [(2, 20)] and len(second) == 1
 		and frappe.db.get_value("Inventory Valuation Event", second[0].reversal_of, "source_detail_name")
 		== issue.items[1].name, (_sle(c.name), second))
 	c2 = _make("Stock Entry", issue.name)
-	check("MAP rows: the next Cancellation offers the first row, 1", [flt(r.qty) for r in c2.items] == [1],
-		[flt(r.qty) for r in c2.items])
+	check("MAP rows: the next Cancellation offers the first row, 1, in its place",
+		[(r.idx, flt(r.qty)) for r in c2.items] == [(1, 1)], [(r.idx, flt(r.qty)) for r in c2.items])
 	_save_submit(c2)
 	ok, msg = _refused(lambda: _make("Stock Entry", issue.name), "nothing left to cancel")
 	check("MAP rows: then nothing is left, the issue nets to nothing",
 		ok and _gl(issue.name, c.name, c2.name) == {} and _bin(it, env.wh) == 20, msg)
+
+	frappe.db.rollback(save_point=SP)
+	frappe.db.savepoint(SP)
+	it, issue = entry((4, 6))
+	c = _make("Stock Entry", issue.name)
+	c.items[1].qty = 2
+	_save_submit(c)
+	c2 = _make("Stock Entry", issue.name)
+	check("MAP rows S-1: after row 1 whole and 2 of row 2, the next draft holds row 2's 4, in its place",
+		[(r.idx, flt(r.qty)) for r in c2.items] == [(2, 4)], [(r.idx, flt(r.qty)) for r in c2.items])
+	_save_submit(c2)
+	check("MAP rows S-1: it posts, and the issue nets to nothing", _gl(issue.name, c.name, c2.name) == {}
+		and _bin(it, env.wh) == 20, _gl(issue.name, c.name, c2.name))
+
+
+def _map_rate_of_own_row(env):
+	"""A further Cancellation shows each row's own original rate (W11 review
+	M-2, overrides/reversal_rate.py): receipt rows of one item at 10 and 20,
+	the first taken back whole with 1 of the second; the next draft holds the
+	second row and shows 20, not the first row's 10."""
+	it = env.item("_CQ-MAP-RATE")
+	rec = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Receipt",
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": q, "t_warehouse": env.wh, "basic_rate": r} for q, r in ((2, 10), (3, 20))]})
+	rec.insert(ignore_permissions=True)
+	rec.submit()
+	c = _make("Stock Entry", rec.name)
+	c.items[1].qty = 1
+	_save_submit(c)
+	c2 = _make("Stock Entry", rec.name)
+	check("MAP own rate: the further draft's row is row 2 at its rate 20",
+		[(r.idx, flt(r.qty), flt(r.basic_rate)) for r in c2.items] == [(2, 2, 20)],
+		[(r.idx, flt(r.qty), flt(r.basic_rate)) for r in c2.items])
+	_save_submit(c2)
+	check("MAP own rate: it takes back 2 at 20 (40)", _sle(c2.name) == [(-2, -40)], _sle(c2.name))
 
 
 def _map_transfer_parts(env):
@@ -380,14 +451,13 @@ def _map_delivery(env):
 	check("MAP F3 DN: a Cancellation of 6 of a delivery of 4 is refused at save, nothing posted",
 		ok and _posted(c.name) == 0 and _bin(it, env.wh) == 16, msg)
 	c.reload()
-	_save_submit(_set_qty(c, 3))
-	check("MAP DN part 1: 3 back at the delivery's 10, in step", _sle(c.name) == [(3, 30)], _sle(c.name))
-	c2 = _make("Delivery Note", dn.name)
-	check("MAP DN part 2: the next Cancellation offers 1", [flt(r.qty) for r in c2.items] == [-1],
-		[flt(r.qty) for r in c2.items])
-	_save_submit(c2)
-	ok, msg = _refused(lambda: _make("Delivery Note", dn.name))
-	check("MAP DN: a third is refused", ok and _bin(it, env.wh) == 20, msg)
+	ok, msg = _refused(lambda: _set_qty(c, 3).save(ignore_permissions=True), "taken back whole", "Sales Return")
+	check("MAP DN: 3 of 4 is refused at save - a delivery is taken back whole; a part is a Sales Return", ok, msg)
+	c.reload()
+	_save_submit(c)
+	check("MAP DN: the whole 4 back at 10", _sle(c.name) == [(4, 40)], _sle(c.name))
+	ok, msg = _refused(lambda: _make("Delivery Note", dn.name), "already exists")
+	check("MAP DN: a second is refused", ok and _bin(it, env.wh) == 20, msg)
 
 
 def _map_receipt(env):
@@ -399,14 +469,68 @@ def _map_receipt(env):
 	check("MAP F3 PR: a Cancellation of 6 of a receipt of 4 is refused at save, nothing posted",
 		ok and _posted(c.name) == 0 and _bin(it, env.wh) == 14, msg)
 	c.reload()
-	_save_submit(_set_qty(c, 3))
-	check("MAP PR part 1: 3 out at 10", _sle(c.name) == [(-3, -30)], _sle(c.name))
-	c2 = _make("Purchase Receipt", pr.name)
-	check("MAP PR part 2: the next Cancellation offers 1", [flt(r.qty) for r in c2.items] == [-1],
-		[flt(r.qty) for r in c2.items])
-	_save_submit(c2)
-	ok, msg = _refused(lambda: _make("Purchase Receipt", pr.name))
-	check("MAP PR: a third is refused, the Bin back to 10", ok and _bin(it, env.wh) == 10, msg)
+	ok, msg = _refused(lambda: _set_qty(c, 3).save(ignore_permissions=True), "taken back whole", "Purchase Return")
+	check("MAP PR: 3 of 4 is refused at save - a receipt is taken back whole; a part is a Purchase Return", ok, msg)
+	c.reload()
+	_save_submit(c)
+	check("MAP PR: the whole 4 out at 10, the Bin back to 10", _sle(c.name) == [(-4, -40)] and _bin(it, env.wh) == 10,
+		_sle(c.name))
+
+
+def _map_invoices(env):
+	"""Invoices are taken back whole: a part is a credit or debit note (W11
+	review S-3, X-1: an invoice's price difference is reversed whole). The
+	Cancellation of an invoice's return above the return is refused (M-2)."""
+	it = env.item("_CQ-MAP-INV")
+	_map_pr(env, it, 20, 10)
+	si = _invoice("Sales Invoice", env, it, 5)
+	c = _make("Sales Invoice", si.name)
+	ok, msg = _refused(lambda: _set_qty(c, 3).save(ignore_permissions=True), "taken back whole", "Credit Note")
+	check("MAP SI: a Cancellation of 3 of a sales invoice of 5 (update stock) is refused at save", ok, msg)
+	ret = _return_of("Sales Invoice", si, 2)
+	u = _make("Sales Invoice", ret.name)
+	ok, msg = _refused(lambda: _set_qty(u, 3).save(ignore_permissions=True), "takes back at most what is left",
+		"<strong>2</strong>")
+	check("MAP SI: the Cancellation of its return of 2 edited to 3 is refused at save - 2 of its 2 left", ok, msg)
+	check("MAP SI: nothing posted by either", _posted(c.name) == 0 and _posted(u.name) == 0)
+	pi = _invoice("Purchase Invoice", env, it, 5, rate=12)
+	d = _make("Purchase Invoice", pi.name)
+	ok, msg = _refused(lambda: _set_qty(d, 2).save(ignore_permissions=True), "taken back whole", "Debit Note")
+	check("MAP PI: a Cancellation of 2 of a purchase invoice of 5 (update stock) is refused at save", ok, msg)
+	d.reload()
+	_save_submit(d)
+	check("MAP PI: the whole 5 back out", _sle(d.name) == [(-5, -60)], _sle(d.name))
+
+
+def _invoice(doctype, env, it, qty, rate=25):
+	party = {"Sales Invoice": {"customer": "_SMK Customer"}, "Purchase Invoice": {"supplier": "_SMK Supplier"}}[doctype]
+	doc = frappe.get_doc({"doctype": doctype, "company": env.company, **party, "update_stock": 1,
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": qty, "rate": rate, "warehouse": env.wh}]})
+	doc.insert(ignore_permissions=True)
+	doc.submit()
+	return doc
+
+
+def _map_additional_costs(env):
+	"""A Stock Entry carrying Additional Costs is taken back whole: the
+	platform rounds each part's share of the cost on its own
+	(core/stock/cancelled_costs.py)."""
+	it = env.item("_CQ-MAP-ADDC")
+	account = frappe.get_cached_value("Company", env.company, "stock_adjustment_account")
+	rec = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Receipt",
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": 3, "t_warehouse": env.wh, "basic_rate": 10}],
+		"additional_costs": [{"expense_account": account, "description": "freight", "amount": 50}]})
+	rec.insert(ignore_permissions=True)
+	rec.submit()
+	c = _make("Stock Entry", rec.name)
+	ok, msg = _refused(lambda: _set_qty(c, 1).save(ignore_permissions=True), "Additional Costs", "taken back whole")
+	check("MAP additional costs: 1 of an entry of 3 carrying 50 of freight is refused at save", ok, msg)
+	c.reload()
+	_save_submit(c)
+	check("MAP additional costs: the whole entry back, then nothing to offer",
+		_gl(rec.name, c.name) == {} and not can_take_back("Stock Entry", rec.name), _gl(rec.name, c.name))
 
 
 def _map_un_return(env):
@@ -423,12 +547,17 @@ def _map_un_return(env):
 	check("MAP F3 un-return: the Cancellation of a return of 4 edited to 6 is refused at save", ok, msg)
 	check("MAP F3 un-return: nothing posted, the Bin still 18", _posted(c.name) == 0 and _bin(it, env.wh) == 18,
 		(_posted(c.name), _bin(it, env.wh)))
+	c.reload()
+	ok, msg = _refused(lambda: _set_qty(c, 2).save(ignore_permissions=True), "a return is taken back whole")
+	check("MAP un-return: 2 of a return of 4 is refused at save - a return is taken back whole", ok, msg)
 
 
 def _map_uat_history(env):
 	"""MAT-STE-2026-00023 on UAT (15/07/2026): its row reads 300 of an issue
 	of 500 at 10, its stock ledger row -300 / +3,000, and its event and GL
-	reversed the whole 5,000. Today's code cannot post that (_map_partial_in_step),
+	reversed the whole 5,000 (read on both UAT sites 23/12/2026: the mirror
+	IVE-2026-000077, qty_basis 300, value +5,000, reversal of
+	IVE-2026-000067 of row 1 of MAT-STE-2026-00019). Today's code cannot post that (_map_partial_in_step),
 	so it is made here: a whole Cancellation, then its rows written back to
 	the UAT figures. Nothing of the issue is left to take back."""
 	it = env.item("_CQ-MAP-UAT23")
@@ -447,12 +576,107 @@ def _map_uat_history(env):
 	check("UAT 00023 shape: row 300, stock ledger -300 / +3,000, event +5,000, GL 5,000 both ways",
 		shape[0] == 300 and shape[1] == [(-300, 3000)] and shape[2] == 5000 and sorted(shape[3].values()) == [-5000, 5000],
 		shape)
+	check("UAT 00023 shape: the issue's event names its row, as UAT's does",
+		frappe.db.get_value("Inventory Valuation Event", mirror.reversal_of, "source_detail_name") == issue.items[0].name)
 	check("UAT 00023 shape: nothing is left to offer", not can_take_back("Stock Entry", issue.name))
 	ok, msg = _refused(lambda: _make("Stock Entry", issue.name), "nothing left to cancel")
 	check("UAT 00023 shape: a further Cancellation is refused by Create Cancellation", ok, msg)
 	ok, msg = _refused(lambda: _hand_made(issue, 200).insert(ignore_permissions=True), "takes back at most what is left",
 		"<strong>0</strong>")
 	check("UAT 00023 shape: a further Cancellation of 200 typed by hand is refused at save - 0 of 500 left", ok, msg)
+
+
+# ------------------------------------------- parts against one whole
+def _book(item, names):
+	"""What Cancellations `names` posted, and where the item stands: GL by
+	account, stock ledger by warehouse, every balance row's closing, Bins."""
+	gl = {}
+	for n in names:
+		for acct, v in _gl(n).items():
+			gl[acct] = flt(gl.get(acct, 0) + v, 2)
+	sle = {}
+	for r in frappe.db.sql("""SELECT warehouse, SUM(actual_qty), SUM(stock_value_difference) FROM `tabStock Ledger Entry`
+			WHERE voucher_no IN %s AND is_cancelled = 0 GROUP BY warehouse""", (tuple(names),)):
+		sle[r[0]] = (flt(r[1], 6), flt(r[2], 2))
+	ipb = {(r.period_year, r.period_month, r.warehouse): (flt(r.closing_qty, 6), flt(r.closing_value, 2))
+		for r in frappe.get_all("Inventory Period Balance", filters={"item_code": item},
+			fields=["period_year", "period_month", "warehouse", "closing_qty", "closing_value"])}
+	bins = {b.warehouse: flt(b.actual_qty, 6) for b in frappe.get_all("Bin", filters={"item_code": item},
+		fields=["warehouse", "actual_qty"])}
+	return {"gl": {k: v for k, v in gl.items() if v}, "sle": sle, "balances": ipb, "bins": bins}
+
+
+def _parts_vs_whole(label, build, parts, when=None, after=None):
+	"""Take a Stock Entry back whole, roll back, take it back in `parts`
+	(quantities of its row): the parts post what the whole posts, by
+	account, stock ledger, balance and Bin, and nothing is left after.
+	`after(names)` checks more on the parts; both runs are rolled back."""
+	frappe.db.savepoint("cq_whole")
+	item, doc = build()
+	whole = _save_submit(_make("Stock Entry", doc.name), posting_date=when)
+	want = _book(item, [whole.name])
+	frappe.db.rollback(save_point="cq_whole")
+	item, doc = build()
+	names = [_save_submit(_set_qty(_make("Stock Entry", doc.name), q), posting_date=when).name for q in parts]
+	got = _book(item, names)
+	check(f"{label}: {' + '.join(map(str, parts))} post what one whole Cancellation posts", got == want, (got, want))
+	check(f"{label}: nothing is left after the last part", not can_take_back("Stock Entry", doc.name))
+	if after:
+		after(names)
+	frappe.db.rollback(save_point="cq_whole")
+
+
+def _map_previous_period(env):
+	prev = add_months(get_first_day(nowdate()), -1)
+	name = frappe.db.get_value("Inventory Period", {"company": env.company, "period_year": prev.year,
+		"period_month": prev.month})
+	if name:
+		frappe.db.set_value("Inventory Period", name, "status", "PREV_OPEN_UNSETTLED", update_modified=False)
+	else:
+		frappe.get_doc({"doctype": "Inventory Period", "company": env.company, "start_date": prev,
+			"status": "PREV_OPEN_UNSETTLED"}).insert(ignore_permissions=True)
+	return prev
+
+
+def _map_backdated_parts(env):
+	"""S-7: a moving average issue entered into the previous month and
+	carried into the open one with its day-1 companion, taken back 1 + 2 + 3
+	(M-1: the stock ledger of the later parts carries the cent its event and
+	GL carry)."""
+	def build():
+		prev = _map_previous_period(env)
+		it = env.item("_CQ-MAP-BD")
+		_map_pr_on(env, it, 10, 10.01, add_days(prev, 1))
+		_map_pr_on(env, it, 10, 20.03, getdate(nowdate()))
+		return it, _se(env.company, "Material Issue", it, 6, env.wh, posting_date=add_days(prev, 5))
+
+	frappe.db.savepoint("cq_bd")
+	it, issue = build()
+	companions = frappe.db.count("Inventory Valuation Event", {"caused_by_event_id": _ives(issue.name)[0].name})
+	frappe.db.rollback(save_point="cq_bd")
+	check("MAP backdated: the issue carried into the open month with a day-1 companion", companions > 0, companions)
+	_parts_vs_whole("MAP backdated issue with its companion", build, (1, 2, 3))
+
+
+def _map_pr_on(env, item, qty, rate, day):
+	from periodic_valuation.tests.smoke_edges import make_pr
+
+	return make_pr(item, env.wh, qty, rate, posting_date=str(day))
+
+
+def _map_previous_month_parts(env):
+	"""S-7: an issue of the previous month cancelled there (DR-75) in three
+	parts of 1."""
+	def build():
+		prev = _map_previous_period(env)
+		it = env.item("_CQ-MAP-PM")
+		_map_pr_on(env, it, 10, 10.01, add_days(prev, 2))
+		issue = _se(env.company, "Material Issue", it, 3, env.wh, posting_date=add_days(prev, 3))
+		_map_pr_on(env, it, 10, 20.03, getdate(nowdate()))
+		return it, issue
+
+	_parts_vs_whole("MAP issue cancelled in its own previous month", build, (1, 1, 1),
+		when=add_days(_map_previous_period(env), 6))
 
 
 # ------------------------------------------------------- standard cost
@@ -474,8 +698,9 @@ def _standard_cost():
 	a = _accounts()
 	env = frappe._dict(wh=wh, a=a)
 	for case in (_std_stock_entry_same_month, _std_issue_later_month, _std_issue_later_month_settled,
-			_std_receipt_later_settled, _std_thirds, _std_delivery, _std_receipt, _std_un_return,
-			_std_whole_unchanged, _std_old_whole_history):
+			_std_receipt_later_settled, _std_sr_then_whole, _std_thirds, _std_delivery, _std_receipt,
+			_std_rejected_receipt, _std_un_return, _std_whole_unchanged, _std_old_whole_history,
+			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts):
 		_case(case, env)
 
 
@@ -579,48 +804,53 @@ def _std_issue_later_month_settled(env):
 def _std_receipt_later_settled(env):
 	"""A receipt of a settled month taken back in two parts in the next one
 	posts what one whole Cancellation posts (exact reversal, the settled
-	share's correction)."""
+	share's correction). A Stock Entry: a Purchase Receipt is taken back
+	whole."""
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
 
-	def setup(code):
+	def build():
 		p = _std_setup()
-		it = _std_item(code, p)
+		it = _std_item("_CQ-STD-RCPT", p)
 		pack.make_pr(it, env.wh, 10, 10, posting_date=str(add_days(p.prev, 1)))
-		pr = pack.make_pr(it, env.wh, 10, 12, posting_date=str(add_days(p.prev, 2)))
+		rec = _se(pack.COMPANY, "Material Receipt", it, 10, env.wh, posting_date=add_days(p.prev, 2), basic_rate=12)
 		_se(pack.COMPANY, "Material Issue", it, 4, env.wh, posting_date=add_days(p.prev, 4))
 		StdEngine(pack.COMPANY, it).close_period(year=p.prev.year, month=p.prev.month, sc=10,
 			source=("Inventory Period", p.pp))
-		return p, it, pr
+		return it, rec
 
-	def state(it, p, names):
-		row = pack.ipb(it, p.cur.year, p.cur.month)
-		by_account = {}
-		for n in names:
-			for acct, v in _gl(n).items():
-				by_account[acct] = flt(by_account.get(acct, 0) + v, 2)
-		return {k: v for k, v in by_account.items() if v}, (flt(row.closing_qty), flt(row.closing_value, 2))
+	def corrected(names):
+		lc = [flt(e.total_ac) for n in names for e in _ives(n) if e.std_trans == "LC"]
+		check("STD F4 receipt, later settled: the settled share is corrected in parts", len(lc) >= 1 and any(lc), lc)
 
-	frappe.db.savepoint("cq_whole")
-	p, it, pr = setup("_CQ-STD-RCPT")
-	whole = _save_submit(_make("Purchase Receipt", pr.name), posting_date=p.today)
-	want = state(it, p, [whole.name])
-	lc_whole = [flt(e.total_ac) for e in _ives(whole.name) if e.std_trans == "LC"]
-	frappe.db.rollback(save_point="cq_whole")
+	_parts_vs_whole("STD F4 receipt of a settled month, taken back in the next", build, (4, 6),
+		when=getdate(nowdate()), after=corrected)
 
-	p, it, pr = setup("_CQ-STD-RCPT")
-	c1 = _save_submit(_set_qty(_make("Purchase Receipt", pr.name), 4), posting_date=p.today)
-	c2 = _make("Purchase Receipt", pr.name)
-	check("STD F4 receipt, later settled: after 4 of 10 the next Cancellation offers 6",
-		[flt(r.qty) for r in c2.items] == [-6], [flt(r.qty) for r in c2.items])
-	_save_submit(c2, posting_date=p.today)
-	got = state(it, p, [c1.name, c2.name])
-	lc_parts = [flt(e.total_ac) for n in (c1.name, c2.name) for e in _ives(n) if e.std_trans == "LC"]
-	check("STD F4 receipt, later settled: 4 + 6 post by account what the whole Cancellation posts, and the month "
-		"closes the same", got == want, (got, want))
-	check("STD F4 receipt, later settled: the settled share's correction comes in the same total",
-		flt(sum(lc_parts), 2) == flt(sum(lc_whole), 2) and bool(lc_whole), (lc_parts, lc_whole))
-	ok, msg = _refused(lambda: _make("Purchase Receipt", pr.name))
-	check("STD F4 receipt, later settled: a third is refused", ok, msg)
+
+def _std_sr_then_whole(env):
+	"""W11 review S-2: part of an issue came back as SR - Future; a
+	Cancellation asking for the whole quantity is refused at save, and by
+	the kernel itself when the save check is not run."""
+	p = _std_setup()
+	it = _std_item("_CQ-STD-S2", p)
+	pack.make_pr(it, env.wh, 10, 10, posting_date=str(add_days(p.prev, 1)))
+	issue = _se(pack.COMPANY, "Material Issue", it, 5, env.wh, posting_date=add_days(p.prev, 3))
+	_save_submit(_set_qty(_make("Stock Entry", issue.name), 2), posting_date=p.today)
+	ok, msg = _refused(lambda: _hand_made(issue, 5).insert(ignore_permissions=True), "takes back at most what is left",
+		"<strong>3</strong>")
+	check("STD S-2: 5 of an issue of 5 after 2 came back is refused at save - 3 left", ok, msg)
+	from periodic_valuation.periodic_moving_average import cancellation as canc
+
+	check_was = canc.validate_cancellation_quantities
+	canc.validate_cancellation_quantities = lambda doc, method=None: None
+	try:
+		frappe.clear_cache(doctype="Stock Entry")
+		c = _hand_made(issue, 5)
+		c.insert(ignore_permissions=True)
+		ok, msg = _refused(lambda: c.submit(), "left to take back")
+	finally:
+		canc.validate_cancellation_quantities = check_was
+	check("STD S-2: with the save check off, the kernel refuses it itself - nothing more posts",
+		ok and _bin(it, env.wh) == 7, (msg, _bin(it, env.wh)))
 
 
 def _std_thirds(env):
@@ -632,9 +862,12 @@ def _std_thirds(env):
 	parts = [_save_submit(_set_qty(_make("Stock Entry", issue.name), 1)).name for _n in range(3)]
 	legs = [_gl(n).get(env.a.stock, 0) for n in parts]
 	sc = [flt(e.total_sc) for n in parts for e in _ives(n) if e.std_trans == "Iss"]
-	check(f"STD thirds: three thirds of {whole} add up to it on GL and on the events ({legs})",
-		whole == 10 and flt(sum(legs), 2) == whole and sorted(legs) == [3.33, 3.33, 3.34] and legs == sc, (legs, sc))
-	check("STD thirds: the issue and its three Cancellations net to nothing", _gl(issue.name, *parts) == {},
+	sles = [_sle(n)[0][1] for n in parts]
+	check(f"STD thirds: three thirds of {whole} add up to it on GL, on the events and in the stock ledger ({legs})",
+		whole == 10 and flt(sum(legs), 2) == whole and sorted(legs) == [3.33, 3.33, 3.34] and legs == sc == sles,
+		(legs, sc, sles))
+	check("STD thirds: the issue and its three Cancellations net to nothing in GL and stock ledger",
+		_gl(issue.name, *parts) == {} and flt(sum(v for n in (issue.name, *parts) for _q, v in _sle(n)), 2) == 0,
 		_gl(issue.name, *parts))
 
 
@@ -648,15 +881,12 @@ def _std_delivery(env):
 	check("STD F3 DN: a Cancellation of 6 of a delivery of 4 is refused at save, nothing posted",
 		ok and _posted(c.name) == 0, msg)
 	c.reload()
-	_save_submit(_set_qty(c, 3))
-	check("STD F4 DN: 3 of 4 back", _sle(c.name) == [(3, 30)], _sle(c.name))
-	c2 = _make("Delivery Note", dn.name)
-	check("STD F4 DN: the next Cancellation offers 1", [flt(r.qty) for r in c2.items] == [-1],
-		[flt(r.qty) for r in c2.items])
-	_save_submit(c2)
-	ok, msg = _refused(lambda: _make("Delivery Note", dn.name))
-	check("STD F4 DN: a third is refused, the delivery nets to nothing", ok and _gl(dn.name, c.name, c2.name) == {},
-		(msg, _gl(dn.name, c.name, c2.name)))
+	ok, msg = _refused(lambda: _set_qty(c, 3).save(ignore_permissions=True), "taken back whole", "Sales Return")
+	check("STD DN: 3 of 4 is refused at save - a delivery is taken back whole", ok, msg)
+	c.reload()
+	_save_submit(c)
+	check("STD DN: the whole 4 back, the delivery nets to nothing", _sle(c.name) == [(4, 40)]
+		and _gl(dn.name, c.name) == {}, (_sle(c.name), _gl(dn.name, c.name)))
 
 
 def _std_receipt(env):
@@ -669,14 +899,29 @@ def _std_receipt(env):
 	check("STD F3 PR: a Cancellation of 6 of a receipt of 4 is refused at save, nothing posted",
 		ok and _posted(c.name) == 0, msg)
 	c.reload()
-	_save_submit(_set_qty(c, 3))
-	check("STD F4 PR: 3 of 4 out at the standard", _sle(c.name) == [(-3, -30)], _sle(c.name))
-	c2 = _make("Purchase Receipt", pr.name)
-	_save_submit(c2)
-	check("STD F4 PR: the next takes the last 1, the receipt nets to nothing",
-		[flt(r.qty) for r in c2.items] == [-1] and _gl(pr.name, c.name, c2.name) == {}, _gl(pr.name, c.name, c2.name))
-	ok, msg = _refused(lambda: _make("Purchase Receipt", pr.name))
-	check("STD F4 PR: a third is refused", ok, msg)
+	ok, msg = _refused(lambda: _set_qty(c, 3).save(ignore_permissions=True), "taken back whole", "Purchase Return")
+	check("STD PR: 3 of 4 is refused at save - a receipt is taken back whole", ok, msg)
+	c.reload()
+	_save_submit(c)
+	check("STD PR: the whole 4 out at the standard, the receipt nets to nothing",
+		_sle(c.name) == [(-4, -40)] and _gl(pr.name, c.name) == {}, _gl(pr.name, c.name))
+
+
+def _std_rejected_receipt(env):
+	"""W11 review S-8 (D-125's open item stays open): a standard cost receipt
+	with a rejected quantity posts two events for one row; its Cancellation
+	is refused at save in words that say so, not as "2 of its 8 left"."""
+	p = _std_setup()
+	it = _std_item("_CQ-STD-REJ", p)
+	_wh, wh2 = pack.ensure_company()
+	pr = frappe.get_doc({"doctype": "Purchase Receipt", "company": pack.COMPANY, "supplier": pack.SUPPLIER,
+		"posting_date": str(p.cur), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": 8, "received_qty": 10, "rejected_qty": 2, "rate": 10, "warehouse": env.wh,
+			"rejected_warehouse": wh2}]})
+	pr.insert(ignore_permissions=True)
+	pr.submit()
+	ok, msg = _refused(lambda: _make("Purchase Receipt", pr.name), "rejected", "return the goods to the supplier")
+	check("STD S-8: the Cancellation of a receipt with a rejected quantity is refused, in words that say why", ok, msg)
 
 
 def _std_un_return(env):
@@ -689,6 +934,84 @@ def _std_un_return(env):
 	ok, msg = _refused(lambda: _set_qty(c, 6).save(ignore_permissions=True), "takes back at most what is left", ret.name)
 	check("STD F3 un-return: the Cancellation of a return of 4 edited to 6 is refused at save, nothing posted",
 		ok and _posted(c.name) == 0, msg)
+	c.reload()
+	ok, msg = _refused(lambda: _set_qty(c, 1).save(ignore_permissions=True), "a return is taken back whole")
+	check("STD un-return: 1 of a return of 4 is refused at save - a return is taken back whole", ok, msg)
+
+
+def _std_transfer_parts(env):
+	"""S-7: a company-scope standard cost transfer taken back 2 + 1."""
+	def build():
+		p = _std_setup()
+		it = _std_item("_CQ-STD-TRF", p)
+		_wh, wh2 = pack.ensure_company()
+		pack.make_pr(it, env.wh, 10, 12, posting_date=str(p.cur))
+		t = frappe.get_doc({"doctype": "Stock Entry", "company": pack.COMPANY, "stock_entry_type": "Material Transfer",
+			"posting_date": nowdate(), "set_posting_time": 1,
+			"items": [{"item_code": it, "qty": 3, "s_warehouse": env.wh, "t_warehouse": wh2}]})
+		t.insert(ignore_permissions=True)
+		t.submit()
+		return it, t
+
+	_parts_vs_whole("STD company-scope transfer", build, (2, 1))
+
+
+def _std_ytd_parts(env):
+	"""S-7: a year-to-date item's issue of a settled month, taken back 2 + 3
+	in the next (the same fiscal year: an exact reversal)."""
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
+	if add_months(get_first_day(nowdate()), -1).year != getdate(nowdate()).year:
+		print("SKIP STD YTD parts: the previous month is in the prior fiscal year")
+		return
+
+	def build():
+		p = _std_setup()
+		it = pack.std_item("_CQ-STD-YTD", view="YTD")
+		pack.scv_release(it, p.prev.year, p.prev.month, 10)
+		pack.make_pr(it, env.wh, 10, 12, posting_date=str(add_days(p.prev, 1)))
+		issue = _se(pack.COMPANY, "Material Issue", it, 5, env.wh, posting_date=add_days(p.prev, 3))
+		StdEngine(pack.COMPANY, it).close_period(year=p.prev.year, month=p.prev.month, sc=10,
+			source=("Inventory Period", p.pp))
+		return it, issue
+
+	_parts_vs_whole("STD year-to-date issue of a settled month", build, (2, 3), when=getdate(nowdate()))
+
+
+def _std_cost_changed_parts(env):
+	"""S-7: an issue and a receipt of the previous open month taken back in
+	parts after its standard changed - today (a new standard for this month)
+	and backdated (a new standard for its own month)."""
+	def change(it, p, backdated):
+		if backdated:
+			frappe.get_doc({"doctype": "Item Standard Cost Version", "company": pack.COMPANY, "item_code": it,
+				"valid_from_year": p.prev.year, "valid_from_month": p.prev.month, "standard_cost": 11,
+				"source_type": "MANUAL_OVERRIDE"}).insert(ignore_permissions=True).release()
+		else:
+			pack.scv_release(it, p.cur.year, p.cur.month, 12)
+
+	for backdated in (False, True):
+		when = "backdated" if backdated else "today"
+
+		def issue_build():
+			p = _std_setup()
+			it = _std_item("_CQ-STD-CHG-I", p)
+			pack.make_pr(it, env.wh, 10, 12, posting_date=str(add_days(p.prev, 1)))
+			issue = _se(pack.COMPANY, "Material Issue", it, 6, env.wh, posting_date=add_days(p.prev, 3))
+			change(it, p, backdated)
+			return it, issue
+
+		def receipt_build():
+			p = _std_setup()
+			it = _std_item("_CQ-STD-CHG-R", p)
+			rec = _se(pack.COMPANY, "Material Receipt", it, 7, env.wh, posting_date=add_days(p.prev, 2), basic_rate=13)
+			change(it, p, backdated)
+			return it, rec
+
+		_parts_vs_whole(f"STD issue of the previous month, its cost changed {when}", issue_build, (1, 2, 3),
+			when=getdate(nowdate()))
+		_parts_vs_whole(f"STD receipt of the previous month, its cost changed {when}", receipt_build, (3, 4),
+			when=getdate(nowdate()))
 
 
 def _std_whole_unchanged(env):
@@ -811,16 +1134,17 @@ def _a46_sale_settled_after(env):
 
 
 def _a46_return_taken_back_in_part(env):
-	"""A return of 3 taken back in part (1) before the month settles: the 2
-	standing are brought to the issue's cost when it settles (Rev Fut-Re on
-	what stands, not skipped because part of the return was undone)."""
+	"""A return of 3 cannot be taken back in part (a return is taken back
+	whole); taken back whole, its SR - Future goes and the month settles on
+	the 5 delivered: 641.67 consumed."""
 	p, it, (dn,) = _a46_month(env, "_CQ-A46-PART", sale=True)
 	ret = _return_of("Delivery Note", dn, 3, posting_date=p.today)
-	u = _save_submit(_set_qty(_make("Delivery Note", ret.name), 1), posting_date=p.today)
-	check("A46 part: the Cancellation of 1 of a return of 3 takes back 1 (at 120)",
-		[(flt(e.qty_adj), flt(e.total_ac)) for e in _ives(u.name) if e.std_trans == "SR - Future"] == [(-1, -120)],
-		_ives(u.name))
+	u = _make("Delivery Note", ret.name)
+	ok, msg = _refused(lambda: _set_qty(u, 1).save(ignore_permissions=True), "a return is taken back whole")
+	check("A46 part: 1 of a return of 3 is refused at save - a return is taken back whole", ok, msg)
+	u.reload()
+	_save_submit(u, posting_date=p.today)
 	_settle(it, p)
 	fut = [flt(e.total_ac) for e in _ives(ret.name) if e.std_trans == "Rev Fut-Re"]
-	check("A46 part: the 2 standing are brought to 2 x 128.3333: Rev Fut-Re 16.67", fut == [16.67], fut)
-	check("A46 part: 385.00 stays consumed", _consumed(it) == 385, _consumed(it))
+	check("A46 part: the return taken back whole brings no Rev Fut-Re, 641.67 stays consumed",
+		fut == [] and _consumed(it) == 641.67, (fut, _consumed(it)))
