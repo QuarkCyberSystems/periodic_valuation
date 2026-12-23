@@ -1438,7 +1438,11 @@ class StdEngine:
 		settlement of its fiscal year, once that year is over; within the year
 		nothing, as each month's settlement gives the whole pool back and the
 		next works it out again."""
-		primary = next((e for e in originals if flt(e.qty_adj)), None)
+		# the row the correction is measured from: the document's movement, or
+		# for a document with value and no quantity (an invoice price
+		# difference, a landed cost) its value row
+		primary = next((e for e in originals if flt(e.qty_adj)), None) or next((e for e in originals
+			if (e.ppv_without_sett or e.rev_flag) and flt(flt(e.total_ac) - flt(e.total_sc), 2)), None)
 		if not primary:
 			return None
 		settled = sorted((x for x in self.settlements(live_only=True)
@@ -1449,14 +1453,6 @@ class StdEngine:
 			settled = [] if getdate(posting_date).year == year else [x for x in settled if x.period_year == year][-1:]
 		if not settled:
 			return None
-		# a cost that switched at its release (before 06/10/2026) had its
-		# revaluation shared by the consumption since the switch, not over the
-		# whole month (_switch_revaluations): the share is left as settled, as
-		# working it out by the month's quantities would correct the difference
-		# between the two rules, not the document
-		if any(self._switch_revaluations(x.period_year, x.period_month, flt(x.es_qty))[0] for x in settled):
-			return None
-
 		changes = self.cost_changes_since(primary)
 		consumed, carried_qty, carried_var = 0.0, 0.0, 0.0
 		for sett in settled:
@@ -1476,7 +1472,16 @@ class StdEngine:
 			variance = flt(sett.variance) + d_var
 			basis = flt(sett.beg_qty) + flt(sett.in_qty) + carried_qty + d_in
 			out = flt(sett.out_qty) + d_out
-			if month[1] == 12 and flt(sett.variance) and not flt(sett.es_var) and flt(sett.es_qty):
+			if self._switch_revaluations(sett.period_year, sett.period_month, flt(sett.es_qty))[0]:
+				# a cost that switched at its release (before 06/10/2026) had its
+				# revaluation shared by the consumption since the switch, not over
+				# the whole month (_switch_revaluations): that month's share is left
+				# as settled, as working it out by the month's quantities would
+				# correct the difference between the two rules, not the document.
+				# The document's variance passes through it to the next month's
+				# pool, and the other months are worked out as any other
+				share = flt(sett.out_var)
+			elif month[1] == 12 and flt(sett.variance) and not flt(sett.es_var) and flt(sett.es_qty):
 				share = variance  # FULL_SETTLE_AT_YEAR_END: all to consumption
 			else:
 				share = r2(variance * out / basis) if basis else 0.0

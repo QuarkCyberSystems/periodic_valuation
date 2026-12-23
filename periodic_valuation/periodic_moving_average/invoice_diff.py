@@ -251,3 +251,23 @@ def _reverse_source_events(doc, original, source_doctype="Purchase Invoice"):
 			from periodic_valuation.periodic_moving_average.kernel import write_value_sle
 			write_value_sle(scope, ipb, source=(doc.doctype, doc.name, orig.source_detail_name),
 				posting_date=doc.posting_date, value_delta=removal)
+
+	_correct_settled_shares(doc, originals)
+
+
+def _correct_settled_shares(doc, originals):
+	"""DR-79 (2): a standard-cost value document (an invoice price difference,
+	a landed cost) of a settled month, reversed in a later one, had its value
+	shared by that month's settlement between consumption and ending stock.
+	The consumption share is worked out again without it, as for a movement
+	(StdEngine.correct_settled_consumption), item by item."""
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
+	scopes = {}
+	for orig in originals:
+		if orig.std_trans and orig.reason_code != "carry_revaluation":
+			scopes.setdefault((orig.item_code, orig.warehouse or ""), []).append(orig)
+	for (item, warehouse), rows in scopes.items():
+		engine = StdEngine(doc.company, item, warehouse)
+		if any(engine.is_period_locked(r.period_year, r.period_month) for r in rows):
+			engine.correct_settled_consumption(rows, (doc.doctype, doc.name, rows[0].source_detail_name), doc.posting_date)
