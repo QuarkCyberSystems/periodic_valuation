@@ -399,11 +399,12 @@ def event_taken(event, exclude=None):
 	return frappe._dict(share=min(flt(share, 9), 1.0), mirrored=min(flt(mirrored, 9), 1.0))
 
 
-def _row_events(doctype, original, detail):
-	"""The movement events the original's row posted (two for a transfer)."""
+def _row_events(doctype, original, row):
+	"""The movement events the original's row posted of its own item (two
+	for a transfer; none for a product bundle's row, whose parts post)."""
 	return frappe.get_all(IVE, filters={"source_doctype": doctype, "source_docname": original,
-		"source_detail_name": detail, "is_cancelled": 0, "qty_basis": (">", 0), "reversal_of": ("is", "not set")},
-		fields=["name", "qty_basis", "value_delta"])
+		"source_detail_name": row.name, "item_code": row.item_code, "is_cancelled": 0, "qty_basis": (">", 0),
+		"reversal_of": ("is", "not set")}, fields=["name", "qty_basis", "value_delta"])
 
 
 def row_left(doctype, original, row, exclude=None, _doc_taken=None):
@@ -412,9 +413,10 @@ def row_left(doctype, original, row, exclude=None, _doc_taken=None):
 
 	A row the valuation kernels posted answers from its events, the least
 	left of them (a transfer's two legs). A row they did not post (an item
-	core values, on the same document) answers from the rows of the
-	submitted Cancellations that take it back."""
-	events = _row_events(doctype, original, row.name)
+	core values, on the same document; a product bundle's row, whose parts
+	post) answers from the rows of the submitted Cancellations that take it
+	back."""
+	events = _row_events(doctype, original, row)
 	if events:
 		qty = max(flt(e.qty_basis) for e in events)
 		left = min(flt(e.qty_basis) * (1 - event_taken(e, exclude).share) for e in events)
