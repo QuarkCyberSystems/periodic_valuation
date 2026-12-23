@@ -441,12 +441,14 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# back exactly what it received (STD-017)
 	mirror = None
 	for r in primaries:
-		mirror = engine.reverse_event(r.name, source=source, posting_date=cd)
+		mirror = engine.reverse_event(r.name, source=source, posting_date=cd, correct_settled=False)
 	# ...but a cancellation dated in a later month than the companion's takes
 	# the units out in its own month: the companion's month still holds them
 	# at the standard the companion brought them to
 	before = lambda r: (int(r.period_year), int(r.period_month)) < (cd.year, cd.month)
-	other_mirrors = [engine.reverse_event(r.name, source=source, posting_date=cd if before(r) else None) for r in others]
+	other_mirrors = [engine.reverse_event(r.name, source=source, posting_date=cd if before(r) else None,
+		correct_settled=False) for r in others]
+	engine.correct_settled_consumption(orig_rows, source, cd)
 	mirror = mirror or (other_mirrors[0] if other_mirrors else None)
 
 	qty = -sum(flt(r.qty_adj) for r in orig_rows)
@@ -564,25 +566,16 @@ def _charged_to_consumption(engine, issue):
 	revalued a period the issue is in - its month for an MTD item, every month
 	of its fiscal year from its own on for a YTD item."""
 	own = (int(issue.period_year), int(issue.period_month))
-	changes = frappe.get_all("Inventory Valuation Event", filters={**engine._scope_filters(),
-		"source_doctype": "Item Standard Cost Version", "std_trans": ("in", ("Rev Beg", "REV In", "REV out")),
-		"is_cancelled": 0, "creation": (">", issue.creation)},
-		fields=["source_docname", "period_year", "period_month", "standard_cost", "actual_cost"])
-	charged = {}
-	for month, change in {((int(c.period_year), int(c.period_month)),
-			(c.source_docname, flt(c.standard_cost), flt(c.actual_cost))) for c in changes}:
-		if month == own or (engine.view == "YTD" and month[0] == own[0] and month > own):
-			charged[month] = charged.get(month, 0.0) + change[1] - change[2]
-	return charged
+	return {month: change for month, change in engine.cost_changes_since(issue).items()
+		if month == own or (engine.view == "YTD" and month[0] == own[0])}
 
 
 def _stock_effect(engine, source, month):
 	"""What the document row `source` has posted to the scope's stock value, up
-	to and including `month`. A settlement's post-close correction is not the
-	row's own (StdEngine.post_close_delta)."""
+	to and including `month`."""
 	return flt(sum(flt(e.total_sc) for e in frappe.get_all("Inventory Valuation Event", filters={
 		**engine._scope_filters(), "source_doctype": source[0], "source_docname": source[1],
-		"source_detail_name": source[2], "is_cancelled": 0, "std_trans": ("!=", "Sett - Delta")},
+		"source_detail_name": source[2], "is_cancelled": 0},
 		fields=["total_sc", "period_year", "period_month"])
 		if (int(e.period_year), int(e.period_month)) <= month), 2)
 

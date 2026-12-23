@@ -21,6 +21,12 @@ the day it runs on.
      Adjustment; with both units back the issue has left nothing, and January
      settles the item as it settles one that was never issued
 
+  6  a December receipt cancelled in January, December settled: the expense
+     its settlement booked is corrected through price variance, with the
+     variance carried forward or FULL_SETTLE at year end, for an MTD and a YTD
+     item; expense, stock and the variance accounts stand as for an item that
+     never had the receipt
+
 Savepoint-rolled-back; run on the throwaway site.
 """
 
@@ -100,6 +106,7 @@ def _net(item, account):
 
 
 def _run(now):
+	from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
 
 	dec, jan = getdate(f"{now.year - 1}-12-01"), getdate(f"{now.year}-01-01")
@@ -189,6 +196,32 @@ def _run(now):
 			gl == {accounts.stock: -20, accounts.reserve: 20} and _net(t, clearing) == 0, (gl, _net(t, clearing)))
 		check("4: January closes 40 at 12 in the source and 10 at 24 in the target",
 			(_closing(t, jan, wh), _closing(t, jan, wh2)) == ((40, 480), (10, 240)), (_closing(t, jan, wh), _closing(t, jan, wh2)))
+
+		# ---- 6: a settled December's receipt, cancelled in January ---------------------------------
+		for setting in ("CARRY_PER_VIEW", "FULL_SETTLE_AT_YEAR_END"):
+			frappe.db.set_value("Periodic Standard Cost Settings", settings, "year_end_variance_carryforward", setting)
+			for view in ("MTD", "YTD"):
+				pair = [pack.std_item(f"_STD-YEAR-SETTLED-{setting[:4]}-{view}-{n}", view=view) for n in (1, 2)]
+				for x in pair:
+					_cost(x, dec, 10)
+					pack.make_pr(x, wh, 40, 12, posting_date=on_dec(3))     # variance 80
+				receipt = pack.make_pr(pair[0], wh, 10, 15, posting_date=on_dec(4))   # 50 more, shared with the rest
+				for x in pair:
+					pack.make_dn(x, wh, 15, posting_date=on_dec(8))
+					StdEngine(pack.COMPANY, x).close_period(year=dec.year, month=12, sc=10, source=("Inventory Period", december))
+				cancellation = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", receipt.name))
+				cancellation.posting_date, cancellation.set_posting_time = f"{now.year}-01-09", 1
+				cancellation.save(ignore_permissions=True)
+				cancellation.submit()
+				stand = []
+				for x in pair:
+					a = StdEngine(pack.COMPANY, x).accounts()
+					stand.append([_net(x, a.stock), _net(x, a.cogs_adj), flt(_net(x, a.ppv) + _net(x, a.reserve), 2)])
+				# 15 of 50 consumed bore 130 x 0.3 = 39; without the receipt 15 of 40, 80 x 0.375 = 30
+				own = {"CARRY_PER_VIEW": 30.0, "FULL_SETTLE_AT_YEAR_END": 80.0}[setting]
+				check(f"6: {view}, {setting} - stock, expense ({own:g}) and variance as for an item without the receipt",
+					stand[0] == stand[1] and stand[0][1] == own, stand)
+		frappe.db.set_value("Periodic Standard Cost Settings", settings, "year_end_variance_carryforward", "CARRY_PER_VIEW")
 
 		# ---- 5: the return of an issue entered across the year end -------------------------------
 		for view in ("MTD", "YTD"):

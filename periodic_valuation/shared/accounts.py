@@ -50,8 +50,10 @@ def _child_account(parenttype, parent, company, warehouse, fieldname):
 	)
 
 
-def get_inventory_account(company, item_code, warehouse=None):
-	item_group = frappe.get_cached_value("Item", item_code, "item_group")
+def get_inventory_account(company, item_code, warehouse=None, under=None):
+	"""`under`: (item group, brand) to resolve with instead of the item's own -
+	what the account would be if the item belonged there."""
+	item_group, brand = under or frappe.get_cached_value("Item", item_code, ["item_group", "brand"]) or (None, None)
 
 	if warehouse:
 		for parenttype, parent in (("Item", item_code), ("Item Group", item_group)):
@@ -67,7 +69,6 @@ def get_inventory_account(company, item_code, warehouse=None):
 		if account:
 			return account
 
-	brand = frappe.get_cached_value("Item", item_code, "brand")
 	if brand:
 		account = frappe.db.get_value(
 			"Item Default", {"parent": brand, "parenttype": "Brand", "company": company},

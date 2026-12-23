@@ -46,21 +46,17 @@ class StockRevaluation(Document):
 		self.total_difference_amount = flt(total, 2)
 
 	def set_current_state(self, row):
-		include_wh = frappe.get_cached_value("Item", row.item_code, "valuation_includes_warehouse")
-		ipb = frappe.get_all(
-			"Inventory Period Balance",
-			filters={
-				"company": self.company,
-				"item_code": row.item_code,
-				"warehouse": (row.warehouse or "") if include_wh else "",
-			},
-			fields=["closing_qty", "closing_value", "moving_avg_price"],
-			order_by="period_year desc, period_month desc",
-			limit=1,
-		)
-		row.current_qty = flt(ipb[0].closing_qty) if ipb else 0
-		row.current_valuation_rate = flt(ipb[0].moving_avg_price) if ipb else 0
-		row.current_stock_value = flt(ipb[0].closing_value) if ipb else 0
+		# the balance of the month the document is dated in, as Stock Count reads
+		# it: the new rate is for that month's stock, and what it changes in a
+		# later month follows by the next-period rule (DR-53). Read from the
+		# latest month, a revaluation dated in the previous one was refused when
+		# the current month was negative, or posted the wrong amount
+		from periodic_valuation.periodic_moving_average.api import get_current_state
+
+		state = get_current_state(self.company, row.item_code, row.warehouse, posting_date=self.posting_date)
+		row.current_qty = flt(state["closing_qty"])
+		row.current_valuation_rate = flt(state["moving_avg_price"])
+		row.current_stock_value = flt(state["closing_value"])
 
 	def on_submit(self):
 		from periodic_valuation.periodic_moving_average.kernel import post_value_event

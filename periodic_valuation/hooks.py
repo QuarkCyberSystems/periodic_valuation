@@ -100,6 +100,10 @@ doc_events = {
 	},
 }
 
+# D-118 (1): the same rule on every accounting-event posting (an Asset Value
+# Adjustment or a scrap posts by events, not by a journal) - qcs_platform.posting
+posting_guards = ["periodic_valuation.overrides.journal_guard.posting_guard"]
+
 # Apps
 # ------------------
 

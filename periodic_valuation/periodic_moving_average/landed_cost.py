@@ -217,3 +217,8 @@ def reverse_cost_events(lcv):
 				value_delta=removal, source=(lcv.doctype, lcv.name))
 			write_value_sle(scope, ipb, source=(lcv.doctype, lcv.name, orig.source_detail_name),
 				posting_date=lcv.posting_date, value_delta=removal)
+
+	# DR-79 (2): a standard-cost landed cost of a settled month - its settled consumption share worked out again
+	from periodic_valuation.periodic_moving_average.invoice_diff import _correct_settled_shares
+
+	_correct_settled_shares(lcv, originals)

@@ -26,7 +26,7 @@ def get_protected_accounts(company):
 	if cached is not None:
 		return set(cached)
 
-	from periodic_valuation.shared.accounts import get_inventory_account
+	from periodic_valuation.shared.accounts import get_all_inventory_accounts
 
 	scopes = frappe.get_all(
 		"Inventory Period Balance",
@@ -34,29 +34,50 @@ def get_protected_accounts(company):
 		fields=["item_code", "warehouse"],
 		distinct=True,
 	)
-	accounts = set()
-	for scope in scopes:
-		account = get_inventory_account(company, scope.item_code, scope.warehouse or None)
-		if account:
-			accounts.add(account)
+	# the reconciliation gate's own account set: what the gate proves, the guard protects
+	accounts = get_all_inventory_accounts(company, scopes)
 
 	frappe.cache.set_value(f"{CACHE_KEY}:{company}", list(accounts), expires_in_sec=CACHE_TTL)
 	return accounts
 
 
-def block_manual_stock_journal(doc, method=None):
+def refuse_protected_accounts(company, rows, posted_by):
+	"""Refuse rows on an inventory account the kernel maintains - the one
+	rule behind the Journal Entry hook and the posting guard (D-118 (1)).
+	`rows` is [(row label, account)]; `posted_by` names what posts them, as
+	the message's subject."""
 	if not frappe.get_hooks("valuation_kernels"):
 		return
-	protected = get_protected_accounts(doc.company)
+	protected = get_protected_accounts(company)
 	if not protected:
 		return
-	for row in doc.get("accounts") or []:
-		if row.account in protected:
+	for label, account in rows:
+		if account in protected:
 			frappe.throw(
 				_(
 					"Row {0}: {1} is an inventory account maintained by the periodic valuation kernel. "
-					"Manual journal entries against it are not allowed - use Stock Revaluation "
+					"{2} against it are not allowed - use Stock Revaluation "
 					"(value), Stock Count (quantity) or Stock Reconciliation instead."
-				).format(row.idx, frappe.bold(row.account)),
+				).format(label, frappe.bold(account), posted_by),
 				title=_("Manual Stock Posting Blocked"),
 			)
+
+
+def block_manual_stock_journal(doc, method=None):
+	refuse_protected_accounts(
+		doc.company, [(row.idx, row.account) for row in doc.get("accounts") or []], _("Manual journal entries")
+	)
+
+
+def posting_guard(source, event, rows):
+	"""`qcs_platform.posting` guard (D-118 (1)): a document
+	posting by accounting events (an Asset Value Adjustment, a scrap) is
+	held to the journal rule - no row on a kernel-maintained inventory
+	account. Core's own "can only be updated via Stock Transactions" check
+	is Journal Entry's and does not run on these rows. A reversal is not
+	guarded: it mirrors what posted."""
+	refuse_protected_accounts(
+		event.company,
+		[(n, row.account) for n, row in enumerate(rows, 1)],
+		_("Postings by {0} {1}").format(_(source[0]), source[1]),
+	)

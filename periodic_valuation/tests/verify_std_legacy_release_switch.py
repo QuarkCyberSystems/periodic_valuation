@@ -25,6 +25,9 @@ revalued once (Rev Rel).
   5  settlement: the release's amount is shared over ending stock and the
      consumption since D (R015); a switch on day 1 settles as the whole-month
      split (R017); nothing consumed since D, all to ending stock (R018)
+     A receipt of that month reversed after it is settled leaves the share as
+     settled: no correction row; one of a clean month before it is corrected
+     for its own month, as if the chain stopped there (R239)
   6  YTD: a switch in the previous month is shared by the consumption since it
      across both months (R020)
   7  FULL_SETTLE December gives the release amount to consumption (R019)
@@ -180,6 +183,8 @@ def _close(a, b):
 def _run(today):
 	day1, last = get_first_day(today), get_last_day(today)
 	early, prev, nxt = add_days(day1, 1), get_first_day(add_months(day1, -1)), add_days(last, 1)
+	from periodic_valuation.periodic_standard_cost.engine import StdEngine
+
 	frappe.db.savepoint("std_legacy_switch")
 	try:
 		wh, _wh2 = pack.ensure_company()
@@ -202,10 +207,51 @@ def _run(today):
 		later = _before_settlement(today, wh, item, day1, early, prev, last)
 		_form_and_migration(today, wh, item, early, prev, last, nxt)
 
+		# a receipt on hand at a switch, its month settled below, cancelled after
+		h = item("SETTLED", 10)
+		kept = pack.make_pr(h, wh, 20, 11, posting_date=str(early))
+		pack.make_pr(h, wh, 60, 11, posting_date=str(early))
+		_switched(h, 12, today)
+		pack.make_dn(h, wh, 30, posting_date=str(today))
+
+		# 5b (R239): a receipt of a clean month before the switch's month, both settled, reversed later. The
+		# clean month's share is worked out again; the switch's month keeps the share it was settled with and
+		# passes the difference on: the same row as when only the clean month had been settled
+		g = item("CLEAN-THEN-SWITCH", 10)
+		clean = pack.make_pr(g, wh, 40, 11, posting_date=str(add_days(prev, 2)))
+		pack.make_pr(g, wh, 60, 10, posting_date=str(add_days(prev, 2)))
+		pack.make_dn(g, wh, 50, posting_date=str(add_days(prev, 3)))
+		_settle(g, prev)
+		_switched(g, 12, today)
+		pack.make_dn(g, wh, 10, posting_date=str(today))
+		g_engine = StdEngine(pack.COMPANY, g)
+		# every row the receipt posted, as the kernel's Cancellation hands them (a receipt of the previous open
+		# month reads REC (BD))
+		g_rows = frappe.get_all("Inventory Valuation Event", filters={"source_docname": clean.name, "item_code": g,
+			"is_cancelled": 0}, fields=["*"], order_by="creation")
+		g_source = ("Purchase Receipt", clean.name, g_rows[0].source_detail_name)
+		frappe.db.savepoint("legacy_clean_only")
+		alone = g_engine.correct_settled_consumption(g_rows, g_source, today)
+		alone = flt(alone.total_ac) if alone else None
+		frappe.db.rollback(save_point="legacy_clean_only")
+
 		# the period machine rolls once; the current month is then settled
 		pack.open_month_after(today)
 		for settle in later:
 			settle()
+		settled = _settle(h, today)
+		g_settled = _settle(g, today)
+		both = g_engine.correct_settled_consumption(g_rows, g_source, nxt)
+		check("5b: a receipt of a clean month before the switch's month: that month is corrected and the switch's month keeps its "
+			"share - the same row as with the clean month alone (R239)",
+			alone and both and _close(flt(both.total_ac), alone)
+			and flt(g_engine._switch_revaluations(today.year, today.month, flt(g_settled.es_qty))[0]),
+			f"alone {alone} both {both and both.total_ac}")
+		engine = StdEngine(pack.COMPANY, h)
+		received = frappe.get_doc("Inventory Valuation Event", {"source_docname": kept.name, "std_trans": "Rec"})
+		row = engine.correct_settled_consumption([received], ("Purchase Receipt", kept.name, received.source_detail_name), nxt)
+		check("5: a receipt of the settled month reversed later corrects nothing: the 160 stays shared by the switch's rule",
+			row is None and flt(engine._switch_revaluations(today.year, today.month, flt(settled.es_qty))[0]) == -160, row)
 		_december(today, wh)
 	finally:
 		frappe.db.rollback(save_point="std_legacy_switch")

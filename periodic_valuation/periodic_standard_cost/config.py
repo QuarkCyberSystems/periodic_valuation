@@ -71,7 +71,8 @@ TRANS_FLAGS = {
 	"Sett - Rev":         Flags("",    0, 0, 1, 0, 0),
 	"Sett - Reverse":     Flags("",    0, 0, 1, 0, 0),
 	"Sett - Rev - Reverse": Flags("",  0, 0, 1, 0, 0),
-	# post-close allocation correction (delta engine, exact-reversal path)
+	# post-close allocation correction, until 15/12/2026; now an LC row with no
+	# stock leg (StdEngine.correct_settled_consumption). Kept for rows posted
 	"Sett - Delta":         Flags("",  0, 0, 1, 0, 0),
 }
 

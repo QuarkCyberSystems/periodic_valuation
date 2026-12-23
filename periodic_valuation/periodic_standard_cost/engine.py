@@ -117,7 +117,10 @@ def get_active_standard_cost(company, item_code, warehouse, posting_date):
 		filters={
 			"company": company,
 			"item_code": item_code,
-			"warehouse": ("in", ((warehouse or "") if include_wh else "", None)),
+			# an item valued per warehouse is priced by that warehouse's own
+			# versions only (DR-78): one without a warehouse, released before
+			# such a release was refused, does not stand in for them
+			"warehouse": warehouse if include_wh and warehouse else ("in", ("", None)),
 			"status": "RELEASED",
 		},
 		fields=["name", "standard_cost", "valid_from_year", "valid_from_month", "released_on",
@@ -128,7 +131,7 @@ def get_active_standard_cost(company, item_code, warehouse, posting_date):
 	if not candidates:
 		frappe.throw(
 			_("No RELEASED Item Standard Cost Version covers {0} for {1}. Release one before posting.").format(
-				posting_date, item_code
+				posting_date, _("{0} in {1}").format(item_code, warehouse) if include_wh and warehouse else item_code
 			),
 			title=_("No Standard Cost"),
 		)
@@ -1346,15 +1349,16 @@ class StdEngine:
 
 
 	# ------------------------------------------------- exact reversal (Phase 4)
-	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None):
+	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None, correct_settled=True):
 		"""EXACT_REVERSAL_WITH_REFERENCE (client appendix, reversal matrix).
 
 		Measured entirely from the ORIGINAL event (original SC, original
 		variance, original cost version - never current STD). Legally posted:
 		- original period still open  -> into the original period
-		- original period settled     -> current-dated; the caller then runs
-		  post_close_delta() for every live settlement of that period (the
-		  variance portion re-enters the current pool via the event flags)
+		- original period settled     -> current-dated, and the settled share of
+		  it is corrected (correct_settled_consumption) - here, or by a caller
+		  that reverses several events of one document together
+		  (`correct_settled` off)
 		"""
 		orig = frappe.get_doc("Inventory Valuation Event", original_name)
 		if frappe.db.exists("Inventory Valuation Event",
@@ -1393,71 +1397,100 @@ class StdEngine:
 				"value_delta", r2(stock_net), update_modified=False)
 			mirror.value_delta = r2(stock_net)
 
-		if locked:
-			for sett in self.settlements(live_only=True):
-				if (sett.period_year, sett.period_month) == (orig.period_year, orig.period_month):
-					self.post_close_delta(sett, orig, source, entry_date=entry_date)
+		if locked and correct_settled:
+			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date)
 		return mirror
 
-	def post_close_delta(self, sett, reversed_orig, source, entry_date=None):
-		"""Forward allocation correction after reversing into a settled period
-		(client worked example: end 40->50 => Dr Inventory 8 / Cr COGS Adj 8).
+	def cost_changes_since(self, event):
+		"""{(year, month): change a unit} of the standard-cost changes booked
+		since `event` that revalued its own month or a later one. A change is
+		read off its revaluation rows: Rev Beg, REV In and REV out of one
+		version carry the same new and old cost."""
+		own = (int(event.period_year), int(event.period_month))
+		rows = frappe.get_all("Inventory Valuation Event", filters={**self._scope_filters(),
+			"source_doctype": "Item Standard Cost Version", "std_trans": ("in", ("Rev Beg", "REV In", "REV out")),
+			"is_cancelled": 0, "creation": (">", event.creation)},
+			fields=["source_docname", "period_year", "period_month", "standard_cost", "actual_cost"])
+		changes = {}
+		for month, change in {((int(r.period_year), int(r.period_month)),
+				(r.source_docname, flt(r.standard_cost), flt(r.actual_cost))) for r in rows}:
+			if month >= own:
+				changes[month] = changes.get(month, 0.0) + change[1] - change[2]
+		return changes
 
-		Pool is unchanged; the quantity basis moves by the reversed event's
-		qty_adj: in-flag events change In, out-flag events change Out/End.
-		"""
-		qd = flt(reversed_orig.qty_adj)
-		beg, in_q = flt(sett.beg_qty), flt(sett.in_qty)
-		end, out = flt(sett.es_qty), flt(sett.out_qty)
-		if reversed_orig.in_flag:
-			in_q -= qd
-			end -= qd
-		elif reversed_orig.out_flag:
-			out += qd  # reversing an issue (qty_adj negative) reduces Out
-			end -= qd
-		else:
-			return
-		var = flt(sett.variance)
-		denom = beg + in_q
-		new_es = r2(var * end / denom) if denom else 0.0
-		new_out = r2(var * out / denom) if denom else 0.0
-		d_es = r2(new_es - flt(sett.es_var))
-		d_out = r2(new_out - flt(sett.out_var))
-		if not d_es and not d_out:
-			return
+	def correct_settled_consumption(self, originals, source, posting_date, entry_date=None):
+		"""A document of a settled month is reversed in a later one: the
+		consumption share of the variance its settlement booked (COGS
+		Adjustment) was worked out with the document in it.
 
-		today = getdate(frappe.utils.nowdate())
-		delta_ive = self.post(trans="Sett - Delta", posting_date=today, source=source,
-			entry_date=entry_date, ref=sett.name, t_sc_override=d_es, post_gl=False)
+		The share is worked out again without it, month by month - a month's
+		ending-stock share opens the next one's pool - and the difference is
+		posted once, on the reversal's date, between COGS Adjustment and the
+		current period's price variance, where its settlement shares it (Vivek,
+		15/12/2026). Stock is not touched: the settlement's own stock leg came
+		back on day 1 of the next month (Sett - Rev). Before, the difference in
+		the ending-stock share was posted to the stock account as well
+		(Sett - Delta), which neither the period balance nor the stock ledger
+		received: a receipt of 10 at 12, standard 10, settled and then cancelled,
+		left -20 on the account with nothing in stock.
 
-		a = self.accounts()
-
-		# The two allocation legs only net to zero while the quantity basis
-		# survives (new_es + new_out == variance). Reversing the very receipt that
-		# created the basis collapses the denominator to zero, both shares fall to
-		# zero, and the pair then carries the whole previously-allocated variance
-		# with nothing on the other side - a Purchase Receipt that refuses to
-		# submit with "Debit and Credit not equal ... Difference is -200". The
-		# variance pool is the counterpart, exactly as in the Sett matrix
-		# (Dr/Cr Inventory + COGS Adjustment against the pools), so give the
-		# residual back to the pools it was allocated out of, split on their
-		# original proportions.
-		residual = r2(-(r2(d_es) + r2(d_out)))
-		pool_legs = []
-		if residual:
-			total_pool = flt(sett.ppv_pool) + flt(sett.rev_pool)
-			ppv_part = r2(residual * (flt(sett.ppv_pool) / total_pool)) if total_pool else residual
-			pool_legs = [(a.ppv, ppv_part), (a.reserve, r2(residual - ppv_part))]
-
-		# a settlement correction belongs to no voucher row: company cost
-		# centre, no dimensions (settlement variances stay as today)
-		from periodic_valuation.shared.event_gl import company_attribution, post_event_gl
-
-		where = company_attribution(self.company)
-		post_event_gl(
-			delta_ive,
-			[(account, amount, "", where) for account, amount in ((a.stock, d_es), (a.cogs_adj, d_out), *pool_legs)],
-			posting_date=today, voucher=(source[0], source[1]), company=self.company,
-			remarks=_("Post-close allocation delta for {0}").format(sett.name),
-		)
-		return delta_ive
+		MTD: every settled month from the document's on. YTD: the last
+		settlement of its fiscal year, once that year is over; within the year
+		nothing, as each month's settlement gives the whole pool back and the
+		next works it out again."""
+		# the row the correction is measured from: the document's movement, or
+		# for a document with value and no quantity (an invoice price
+		# difference, a landed cost) its value row
+		primary = next((e for e in originals if flt(e.qty_adj)), None) or next((e for e in originals
+			if (e.ppv_without_sett or e.rev_flag) and flt(flt(e.total_ac) - flt(e.total_sc), 2)), None)
+		if not primary:
+			return None
+		settled = sorted((x for x in self.settlements(live_only=True)
+			if (int(primary.period_year), int(primary.period_month)) <= (x.period_year, x.period_month)
+			< (getdate(posting_date).year, getdate(posting_date).month)), key=lambda x: (x.period_year, x.period_month))
+		if self.view == "YTD":
+			year = int(primary.period_year)
+			settled = [] if getdate(posting_date).year == year else [x for x in settled if x.period_year == year][-1:]
+		if not settled:
+			return None
+		changes = self.cost_changes_since(primary)
+		consumed, carried_qty, carried_var = 0.0, 0.0, 0.0
+		for sett in settled:
+			month = (sett.period_year, sett.period_month)
+			covers = (lambda m: m[0] == month[0] and m <= month) if self.view == "YTD" else (lambda m: m == month)
+			rows = [e for e in originals if covers((int(e.period_year), int(e.period_month)))]
+			d_in = -sum(flt(e.qty_adj) for e in rows if e.in_flag)
+			d_out = sum(flt(e.qty_adj) for e in rows if e.out_flag)
+			d_var = carried_var - sum(flt(e.total_ac) - flt(e.total_sc) for e in rows
+				if e.ppv_without_sett or e.rev_flag)
+			# a cost change's revaluation of the units feeds the pool when they
+			# came in (REV In) or, for an MTD item, stood in the month's opening
+			# (Rev Beg); not when they were issued (REV out)
+			own = month == (int(primary.period_year), int(primary.period_month))
+			if primary.in_flag or (self.view == "MTD" and not own):
+				d_var += flt(primary.qty_adj) * sum(change for when, change in changes.items() if covers(when))
+			variance = flt(sett.variance) + d_var
+			basis = flt(sett.beg_qty) + flt(sett.in_qty) + carried_qty + d_in
+			out = flt(sett.out_qty) + d_out
+			if self._switch_revaluations(sett.period_year, sett.period_month, flt(sett.es_qty))[0]:
+				# a cost that switched at its release (before 06/10/2026) had its
+				# revaluation shared by the consumption since the switch, not over
+				# the whole month (_switch_revaluations): that month's share is left
+				# as settled, as working it out by the month's quantities would
+				# correct the difference between the two rules, not the document.
+				# The document's variance passes through it to the next month's
+				# pool, and the other months are worked out as any other
+				share = flt(sett.out_var)
+			elif month[1] == 12 and flt(sett.variance) and not flt(sett.es_var) and flt(sett.es_qty):
+				share = variance  # FULL_SETTLE_AT_YEAR_END: all to consumption
+			else:
+				share = r2(variance * out / basis) if basis else 0.0
+			consumed += share - flt(sett.out_var)
+			carried_var = variance - share - flt(sett.es_var)
+			carried_qty += d_in - d_out
+		consumed = r2(consumed)
+		if not consumed:
+			return None
+		return self.post(trans="LC", posting_date=posting_date, source=source, entry_date=entry_date,
+			ref=settled[0].name, t_sc_override=0, t_ac_override=-consumed, offset_account=self.accounts().cogs_adj,
+			extra={"reason_code": "settlement"})

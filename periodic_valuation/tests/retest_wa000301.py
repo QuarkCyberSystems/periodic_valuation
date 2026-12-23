@@ -3,7 +3,9 @@
 
 """WA-0003-01 UAT-01 RE-ENTRY - recreate every client-reported issue on the
 LIVE site with fresh items and REAL vouchers, so the fixes can be inspected
-on the actual documents.
+on the actual documents. On a site without the UAT masters (supplier QCS,
+UAT Stores - BC, UAT Customer) it creates them in Badia Cement; on a site
+without that company it skips with the reason.
 
   bench --site <site> execute periodic_valuation.tests.retest_wa000301.run --kwargs '{"commit": true}'
 
@@ -14,7 +16,7 @@ tag, so re-running makes a fresh set.
 """
 
 import frappe
-from frappe.utils import add_days, flt, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, nowdate
 
 CO = "Badia Cement"
 WH = "UAT Stores - BC"
@@ -131,7 +133,54 @@ def cancel(dt, name):
 	return cx
 
 
+def ensure_fixtures():
+	"""The UAT masters this re-entry uses. On the UAT site they exist; on a
+	throwaway site (company Badia Cement / BC) the missing ones are created,
+	so the re-entries run instead of failing on a lookup. Returns the reason
+	to skip when the site has no such company."""
+	from periodic_valuation.tests.smoke_kernel import ensure_masters, get_company
+
+	if not frappe.db.exists("Company", CO):
+		return f"no company {CO} on this site"
+	if frappe.db.exists("Warehouse", WH) and frappe.db.exists("Supplier", SUP) \
+			and frappe.db.exists("Customer", CUST):
+		return None                         # the UAT site: its own masters, nothing created
+	if frappe.db.get_value("Company", CO, "abbr") != WH.rsplit(" - ", 1)[1]:
+		return f"{CO} is not abbreviated {WH.rsplit(' - ', 1)[1]}, so {WH} cannot exist"
+	if get_company() == CO:
+		ensure_masters()                    # Periodic Moving Average Settings for the company
+	if not frappe.db.exists("Periodic Moving Average Settings", {"company": CO}):
+		return f"{CO} has no Periodic Moving Average Settings"
+	if not frappe.db.exists("Warehouse", WH):
+		frappe.get_doc({"doctype": "Warehouse", "warehouse_name": WH.rsplit(" - ", 1)[0],
+			"company": CO}).insert(ignore_permissions=True)
+	if not frappe.db.exists("Supplier", SUP):
+		frappe.get_doc({"doctype": "Supplier", "supplier_name": SUP,
+			"supplier_group": frappe.get_all("Supplier Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
+		}).insert(ignore_permissions=True)
+	# the two open months item 8 posts into, where missing: previous-open and OPEN
+	for when, status in ((add_months(get_first_day(nowdate()), -1), "PREV_OPEN_UNSETTLED"),
+			(get_first_day(nowdate()), "OPEN")):
+		if not frappe.db.exists("Inventory Period", {"company": CO,
+				"period_year": when.year, "period_month": when.month}):
+			doc = frappe.get_doc({"doctype": "Inventory Period", "company": CO, "start_date": str(when)})
+			doc.flags.ignore_validate = True
+			doc.insert(ignore_permissions=True)
+			frappe.db.set_value("Inventory Period", doc.name, "status", status, update_modified=False)
+	if not frappe.db.exists("Customer", CUST):
+		frappe.get_doc({"doctype": "Customer", "customer_name": CUST,
+			"customer_group": frappe.get_all("Customer Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
+			"territory": frappe.get_all("Territory", filters={"is_group": 0}, limit=1, pluck="name")[0],
+		}).insert(ignore_permissions=True)
+	return None
+
+
 def run(commit=False):
+	skip = ensure_fixtures()
+	if skip:
+		print(f"SKIP retest_wa000301: {skip}. It re-enters the client's UAT-01 issues on the UAT masters.")
+		frappe.db.rollback()
+		return
 	frappe.db.set_single_value("Buying Settings", "maintain_same_rate", 0)
 	frappe.db.set_single_value("Accounts Settings", "over_billing_allowance", 50)
 	frappe.db.set_single_value("Selling Settings", "maintain_same_sales_rate", 0)
@@ -198,13 +247,14 @@ def run(commit=False):
 	# --- Item 8: backdated Stock Count uses prior-period on-hand + cascades
 	try:
 		it = sc(8, "BDCOUNT")
-		pr(it, 100, 10, "2026-06-15")     # prior period (June)
-		pr(it, 10, 10, today)             # current (July)
-		scb = count(it, 90, "2026-06-20")  # count in June: 90 vs 100 -> -10
-		jun = ipb(it, 2026, 6); cur = ipb(it)
-		result("8", f"backdated count {scb.name}: June 90/900, current cascades to 100/1000",
-			flt(jun.closing_qty) == 90 and flt(cur.closing_qty) == 100,
-			f"Jun {jun.closing_qty} cur {cur.closing_qty}")
+		prior = add_months(get_first_day(today), -1)                 # the previous-open month
+		pr(it, 100, 10, str(prior.replace(day=15)))
+		pr(it, 10, 10, today)                                         # current month
+		scb = count(it, 90, str(prior.replace(day=20)))               # count there: 90 vs 100 -> -10
+		bd = ipb(it, prior.year, prior.month); cur = ipb(it)
+		result("8", f"backdated count {scb.name}: {prior:%Y-%m} 90/900, current cascades to 100/1000",
+			flt(bd.closing_qty) == 90 and flt(cur.closing_qty) == 100,
+			f"{prior:%Y-%m} {bd.closing_qty} cur {cur.closing_qty}")
 	except Exception as e:
 		result("8", "backdated count carryover", False, str(e)[:120])
 
@@ -283,3 +333,6 @@ def run(commit=False):
 	else:
 		frappe.db.rollback()
 		print("\n(dry run - rolled back; pass commit=True to persist)")
+	failed = [r for r in RESULTS if not r[2]]
+	if failed:
+		raise Exception(f"{len(failed)} WA-0003-01 re-entries failed: " + "; ".join(f"[{r[0]}] {r[1]}" for r in failed))

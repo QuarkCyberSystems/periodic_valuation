@@ -73,8 +73,13 @@ def _run():
 	frappe.db.commit()
 	frappe.db.savepoint("std_reval_split")
 	try:
-		pack.make_period(prev.year, prev.month, "PREV_OPEN_UNSETTLED")
-		pack.make_period(cur.year, cur.month, "OPEN")
+		pp = pack.make_period(prev.year, prev.month, "PREV_OPEN_UNSETTLED")
+		cp = pack.make_period(cur.year, cur.month, "OPEN")
+		# only this suite's two months are open: a committed suite run earlier on the site (uat_std_pack) can leave a
+		# later month OPEN, where the release would then write its split (rolled back with the savepoint)
+		for other_open in frappe.get_all("Inventory Period", filters={"company": pack.COMPANY,
+				"status": ("in", ("OPEN", "PREV_OPEN_UNSETTLED")), "name": ("not in", (pp, cp))}, pluck="name"):
+			frappe.db.set_value("Inventory Period", other_open, "status", "SETTLED_FROZEN", update_modified=False)
 
 		# ---- 1 ------------------------------------------------------------------
 		it = _scenario("_STD-REVSPLIT-MTD", "MTD", wh, prev, cur)

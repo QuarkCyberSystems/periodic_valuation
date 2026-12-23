@@ -5,14 +5,15 @@
 
 Exercises what a user can click on a Periodic Standard Cost document and its
 module records: core Cancel (must be refused everywhere the ledger is
-immutable), Create Cancellation on every supported doctype, Duplicate of a
-reversal document, Reverse Settlement rules, Settlement Run cancel, edits and
-deletes of released cost versions, settlement rows and valuation events.
+immutable), Create Cancellation on every supported doctype and against a
+settled month, Duplicate of a reversal document, Reverse Settlement rules,
+Settlement Run cancel, edits and deletes of released cost versions, settlement
+rows and valuation events.
 Rolled back unless commit=True.
 """
 
 import frappe
-from frappe.utils import flt, getdate, nowdate
+from frappe.utils import add_days, add_months, flt, get_first_day, getdate, nowdate
 
 from periodic_valuation.tests.smoke_edges import make_dn, make_pr
 from periodic_valuation.tests.smoke_kernel import ensure_masters, get_company
@@ -26,6 +27,19 @@ def pack_open(company, d):
 	from periodic_valuation.tests.uat_std_pack import open_month_after
 
 	open_month_after(d, company)
+
+
+def previous_month_open(company, today):
+	"""The first day of the month before today's, that month taking postings."""
+	prev = get_first_day(add_months(today, -1))
+	name = frappe.db.get_value("Inventory Period", {"company": company, "period_year": prev.year,
+		"period_month": prev.month})
+	if name:
+		frappe.db.set_value("Inventory Period", name, "status", "PREV_OPEN_UNSETTLED", update_modified=False)
+	else:
+		frappe.get_doc({"doctype": "Inventory Period", "company": company, "start_date": prev,
+			"status": "PREV_OPEN_UNSETTLED"}).insert(ignore_permissions=True)
+	return prev
 
 
 def check(label, ok, detail=""):
@@ -171,23 +185,49 @@ def run(commit=False):
 		lambda: frappe.get_doc("Delivery Note", make_cancellation("Delivery Note", dn.name)).submit())
 
 	# ------------------------------------- cancellation after the month is settled
+	# A settled month takes no posting until its settlement is reversed (DR-08,
+	# DR-21), refused already when the draft is saved (STD-016). The reversal of
+	# one of its documents posts in the current period (DR-21, DR-66, DR-74),
+	# and that is the OPEN Inventory Period, not the calendar month (DR-64).
+	# So the Cancellation's own date decides, and each date has one outcome.
+	#
+	# The month before is settled, this month is OPEN. 10 received at 12 against
+	# a standard of 10: SC 100 / AC 120, reversed as -100 / -120.
+	prev = previous_month_open(company, today)
+	item_p = std_item("_ACT-STD-PREV")
+	scv_release(company, item_p, prev.year, prev.month, 10)
+	pr_p = make_pr(item_p, wh, 10, 12, posting_date=str(add_days(prev, 2)))
+	StdEngine(company, item_p, wh).close_period(year=prev.year, month=prev.month, sc=10, source=("Item", item_p))
+	cx = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", pr_p.name))
+	cx.posting_date = str(add_days(prev, 9))
+	refused("a Cancellation dated in the settled month is refused when it is saved",
+		lambda: cx.save(ignore_permissions=True), "already settled", item_p)
+	cx.reload()
+	try:
+		cx.submit()
+	except frappe.ValidationError as e:
+		print("  refused: " + frappe.utils.strip_html(str(e))[:160])
+	m = one_ive(source_docname=cx.name, reversal_of=("is", "set"))
+	m = [x for x in m if flt(x.qty_adj)]
+	check("dated in the OPEN month, the same Cancellation posts there: one mirror of the receipt, -10 / -100 / -120",
+		len(m) == 1 and str(m[0].posting_date) == nowdate() and flt(m[0].qty_adj) == -10
+		and flt(m[0].total_sc) == -100 and flt(m[0].total_ac) == -120, str(m))
+
+	# This month is settled in its turn, the next one is OPEN, and the calendar
+	# is still here: today lies in the settled month, so Create Cancellation -
+	# which dates its draft today - is refused.
 	item_s = std_item("_ACT-STD-SETTLED")
 	scv_release(company, item_s, today.year, today.month, 10)
 	pr_s = make_pr(item_s, wh, 10, 12)
 	eng = StdEngine(company, item_s, wh)
 	pack_open(company, today)  # a month is settled while previous-open (DR-69)
 	sett = eng.close_period(year=today.year, month=today.month, sc=10, source=("Item", item_s))
-	try:
-		# refused already when the draft is saved (STD-016: refuse on Save)
-		cx = frappe.get_doc("Purchase Receipt", make_cancellation("Purchase Receipt", pr_s.name))
-		cx.submit()
-		m = one_ive(source_docname=cx.name)
-		delta = one_ive(item_code=item_s, std_trans="Sett - Delta")
-		check("cancellation of a document in a settled month posts current-dated mirror + settlement delta",
-			m and str(m[0].posting_date) == nowdate() and delta, f"mirror {m} delta {delta}")
-	except frappe.ValidationError as e:
-		check("cancellation of a document in a settled month is refused with a clear message",
-			"settled" in str(e).lower(), frappe.utils.strip_html(str(e))[:160])
+	refused("Create Cancellation dated today is refused while today's month is settled for the item",
+		lambda: make_cancellation("Purchase Receipt", pr_s.name), "already settled", item_s, "next open month")
+	check("the refused Create Cancellation leaves no document and no settlement correction",
+		not frappe.db.exists("Purchase Receipt", {"cancellation_against": pr_s.name})
+		and not one_ive(item_code=item_s, std_trans="LC"),
+		str(one_ive(item_code=item_s)))
 
 	# ------------------------------------- settlement / run / governance records
 	run_doc = frappe.get_doc({"doctype": "Inventory Period Settlement Run", "company": company,
@@ -232,9 +272,9 @@ def run(commit=False):
 
 	failed = [x for x in CHECKS if not x[1]]
 	print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")
-	if failed:
-		print("FAILED: " + "; ".join(x[0] for x in failed))
 	if commit and not failed:
 		frappe.db.commit()
 	else:
 		frappe.db.rollback()
+	if failed:
+		raise Exception("STD action failures: " + "; ".join(x[0] for x in failed))

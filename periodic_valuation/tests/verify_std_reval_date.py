@@ -121,8 +121,10 @@ def _run():
 		v70 = _version(company, s05, prev, 70)
 		eng = StdEngine(company, s05)
 		src = ("Item Standard Cost Version", v70.name)
-		eng.post(trans="Rec", qty=150, sc=70, ac=70, posting_date=str(today), source=src)
-		eng.post(trans="Iss", qty=40, sc=70, posting_date=str(today), source=src)
+		# dated before the simulated release day (the 15th): a movement dated
+		# after the release would be one the release cannot have seen
+		eng.post(trans="Rec", qty=150, sc=70, ac=70, posting_date=str(day1), source=src)
+		eng.post(trans="Iss", qty=40, sc=70, posting_date=str(day1), source=src)
 		v90 = _version(company, s05, today, 90, on=mid)
 		t = _triplet(v90.name)
 		check("S05 (client ISCV-2026-00041): REV In 3,000 and REV out -800",

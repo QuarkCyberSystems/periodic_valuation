@@ -52,6 +52,10 @@ frappe.ui.form.on("Stock Revaluation", {
 			__("View")
 		);
 	},
+
+	posting_date(frm) {
+		(frm.doc.items || []).forEach((row) => fetch_current_state(frm, row.doctype, row.name));
+	},
 });
 
 frappe.ui.form.on("Stock Revaluation Item", {
@@ -69,7 +73,13 @@ function fetch_current_state(frm, cdt, cdn) {
 	if (!row.item_code || !frm.doc.company) return;
 	frappe.call({
 		method: "periodic_valuation.periodic_moving_average.api.get_current_state",
-		args: { company: frm.doc.company, item_code: row.item_code, warehouse: row.warehouse },
+		args: {
+			company: frm.doc.company,
+			item_code: row.item_code,
+			warehouse: row.warehouse,
+			// the balance of the month being posted into, as the server reads it
+			posting_date: frm.doc.posting_date,
+		},
 		callback(r) {
 			if (!r.message) return;
 			frappe.model.set_value(cdt, cdn, {
@@ -77,6 +87,12 @@ function fetch_current_state(frm, cdt, cdn) {
 				current_valuation_rate: r.message.moving_avg_price,
 				current_stock_value: r.message.closing_value,
 			});
+			// keep the difference in step with the refreshed balance
+			const cur = locals[cdt][cdn];
+			if (cur && flt(cur.new_valuation_rate)) {
+				frappe.model.set_value(cdt, cdn, "difference_amount",
+					flt(r.message.closing_qty) * (flt(cur.new_valuation_rate) - flt(r.message.moving_avg_price)));
+			}
 		},
 	});
 }
