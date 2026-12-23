@@ -1399,7 +1399,13 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	posting_date = sle.get("posting_date")
 	map_before = flt(ipb.moving_avg_price)
 	want = abs(flt(sle.get("actual_qty")))
-	orig = next((e for e in unreversed if flt(e.left - want, 6) == 0), unreversed[0])
+	# the event whose remaining quantity is this row's, else one that still
+	# holds it; one this Cancellation has already drawn on (a transfer's
+	# other leg, the same row) last
+	drawn = set(frappe.get_all("Inventory Valuation Event", filters={"source_docname": controller.name,
+		"reversal_of": ("in", [e.name for e in unreversed]), "is_cancelled": 0}, pluck="reversal_of"))
+	orig = min(unreversed, key=lambda e: (e.name in drawn, flt(e.left - want, 6) != 0, flt(e.left - want, 6) < 0,
+		unreversed.index(e)))
 	if flt(orig.qty_basis) and flt(want - orig.left, 6) > 0:
 		# the document's own check (cancellation.validate_cancellation_quantities)
 		# refuses this at save; a kernel never takes back more than is left

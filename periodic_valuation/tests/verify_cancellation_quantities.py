@@ -207,6 +207,7 @@ def _moving_average():
 	_case(_map_stock_entry, env)
 	_case(_map_thirds, env)
 	_case(_map_two_rows, env)
+	_case(_map_transfer_parts, env)
 	_case(_map_delivery, env)
 	_case(_map_receipt, env)
 	_case(_map_un_return, env)
@@ -335,6 +336,31 @@ def _map_two_rows(env):
 	ok, msg = _refused(lambda: _make("Stock Entry", issue.name), "nothing left to cancel")
 	check("MAP rows: then nothing is left, the issue nets to nothing",
 		ok and _gl(issue.name, c.name, c2.name) == {} and _bin(it, env.wh) == 20, msg)
+
+
+def _map_transfer_parts(env):
+	"""A company-scope transfer taken back in two parts: each part moves both
+	legs back, each leg from its own event."""
+	from periodic_valuation.tests.smoke_edges import make_transfer
+
+	abbr = frappe.db.get_value("Company", env.company, "abbr")
+	w2 = f"_CQ Stores 2 - {abbr}"
+	if not frappe.db.exists("Warehouse", w2):
+		frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "_CQ Stores 2", "company": env.company}).insert(
+			ignore_permissions=True)
+	it = env.item("_CQ-MAP-TRF")
+	_map_pr(env, it, 10, 10)
+	t = make_transfer(it, 3, env.wh, w2)
+	c = _save_submit(_set_qty(_make("Stock Entry", t.name), 2))
+	check("MAP transfer part 1: 2 of 3 back - 9 / 1 in the two warehouses",
+		(_bin(it, env.wh), _bin(it, w2)) == (9, 1), (_bin(it, env.wh), _bin(it, w2)))
+	c2 = _make("Stock Entry", t.name)
+	check("MAP transfer part 2: the next Cancellation offers 1", [flt(r.qty) for r in c2.items] == [1],
+		[flt(r.qty) for r in c2.items])
+	_save_submit(c2)
+	check("MAP transfer part 2: all back - 10 / 0, each leg's event taken back whole",
+		(_bin(it, env.wh), _bin(it, w2)) == (10, 0) and not can_take_back("Stock Entry", t.name),
+		(_bin(it, env.wh), _bin(it, w2)))
 
 
 def _map_delivery(env):
