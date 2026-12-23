@@ -46,12 +46,12 @@ def restore_original_rates(doc, method=None):
 	except frappe.DoesNotExistError:
 		return
 
-	src_rows = original.get("items") or []
-	for idx, row in enumerate(doc.get("items") or []):
-		src = src_rows[idx] if idx < len(src_rows) else None
-		# copy_doc preserves row order; verify the item before trusting it
-		if not src or src.item_code != row.item_code:
-			src = next((r for r in src_rows if r.item_code == row.item_code), None)
+	# each row's own original row, paired as the kernels pair it (a further
+	# Cancellation leaves out the rows already taken back, so the positions
+	# no longer line up)
+	from periodic_valuation.periodic_moving_average.cancellation import original_rows
+
+	for row, src in original_rows(doc, original):
 		if not src:
 			continue
 		if flt(row.basic_rate) == flt(src.basic_rate):

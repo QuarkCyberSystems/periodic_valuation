@@ -85,6 +85,10 @@ def historical_unit_cost(engine, orig):
 	once its period is settled the consumption variance per unit. Returns
 	(total, the part at the standard the issue posted at).
 
+	The total is not rounded: a quantity is multiplied by it and the amount
+	rounded once (W11 F2, handoff A46: 1,155 / 9 = 128.3333 a unit; 2 of 5
+	returned recover 256.67, not 2 x 128.33 = 256.66, and 385.00 stays).
+
 	The bridge is the Issue (BD) - Rev row of the same document row, whatever
 	the issue's own label: one entered into a reopened month posts plain Iss
 	with that bridge (DR-76). An issue entered across the year end is bridged
@@ -98,7 +102,7 @@ def historical_unit_cost(engine, orig):
 	bridge = sum(-flt(b.total_sc) for b in frappe.get_all("Inventory Valuation Event", filters={
 		**engine._scope_filters(), "source_docname": orig.source_docname, "source_detail_name": orig.source_detail_name,
 		"std_trans": "Issue (BD) - Rev", "reversal_of": ("is", "not set")}, fields=["total_sc"])) / qty
-	return r2(sc_now + bridge + _consumption_variance_per_unit(engine, orig)), sc_posted
+	return sc_now + bridge + _consumption_variance_per_unit(engine, orig), sc_posted
 
 
 def _consumption_variance_per_unit(engine, orig):
@@ -220,25 +224,41 @@ def sync_previous_period_returns(engine):
 	# the mirror that undoes an SR - Future names no issue, so it is not one
 	returns = frappe.get_all("Inventory Valuation Event", filters={
 		**engine._scope_filters(), "std_trans": SR_FUTURE, "reference_receipt_event": ("is", "set")},
-		fields=["name", "qty_adj", "actual_cost", "period_year", "period_month", "posting_date",
+		fields=["name", "qty_adj", "total_ac", "period_year", "period_month", "posting_date",
 			"source_doctype", "source_docname", "source_detail_name", "reference_receipt_event"],
 		order_by="creation asc")
 	if not returns:
 		return
-	reversed_ = set(frappe.get_all("Inventory Valuation Event", filters={
-		**engine._scope_filters(), "reversal_of": ("in", [r.name for r in returns])}, pluck="reversal_of"))
+	# what undoes them, in whole or in part (a Cancellation of the return
+	# that takes back part of it, D-123 amendment)
+	undone = {}
+	for m in frappe.get_all("Inventory Valuation Event", filters={
+			**engine._scope_filters(), "reversal_of": ("in", [r.name for r in returns]), "is_cancelled": 0},
+			fields=["reversal_of", "qty_adj", "total_ac"]):
+		undone.setdefault(m.reversal_of, []).append(m)
 	a = engine.accounts()
 	for sr in returns:
-		if sr.name in reversed_:
+		# the quantity still standing, and what its expense was brought to so
+		# far: the return's own amount, its Rev Fut-Re rows, and what undid
+		# part of either
+		qty = flt(flt(sr.qty_adj) + sum(flt(m.qty_adj) for m in undone.get(sr.name, ())), 6)
+		if qty <= 0:
 			continue
 		orig = frappe.get_doc("Inventory Valuation Event", sr.reference_receipt_event)
 		cost, _posted = historical_unit_cost(engine, orig)
-		last = frappe.get_all("Inventory Valuation Event", filters={
+		adjusted = frappe.get_all("Inventory Valuation Event", filters={
 			**engine._scope_filters(), "std_trans": REV_FUTURE, "settlement_ref": sr.name,
-			"reversal_of": ("is", "not set")}, fields=["standard_cost"], order_by="creation desc", limit=1)
-		applied = flt(last[0].standard_cost) if last else flt(sr.actual_cost)
-		qty = flt(sr.qty_adj)
-		amount = r2(qty * (cost - applied))
+			"reversal_of": ("is", "not set"), "is_cancelled": 0}, pluck="name")
+		booked = flt(sr.total_ac) + sum(flt(m.total_ac) for m in undone.get(sr.name, ()))
+		if adjusted:
+			booked += flt(frappe.db.sql("""SELECT COALESCE(SUM(total_ac), 0) FROM `tabInventory Valuation Event`
+				WHERE is_cancelled = 0 AND (name IN %(rows)s OR reversal_of IN %(rows)s)""",
+				{"rows": adjusted})[0][0])
+		# the standing quantity at the issue's cost, rounded once, less what is
+		# booked so far (it multiplied the change of a unit cost rounded to the
+		# cent, W11 F2)
+		amount = r2(r2(qty * cost) - booked)
+		applied = flt(booked / qty, 6)
 		if not amount:
 			continue
 		day = get_first_day(sr.posting_date)
@@ -252,7 +272,7 @@ def sync_previous_period_returns(engine):
 		post_event_gl(ive, [(a.reserve, amount, a.cogs_adj), (a.cogs_adj, -amount, a.reserve)],
 			posting_date=day, company=engine.company,
 			remarks=_("STD event {0} ({1}): {2} reversed in a later period, its issue cost {3} -> {4}").format(
-				ive.name, REV_FUTURE, sr.name, applied, cost))
+				ive.name, REV_FUTURE, sr.name, applied, flt(cost, 6)))
 		engine.refresh_ipb_pools(day.year, day.month)
 
 

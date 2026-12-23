@@ -1367,15 +1367,27 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 			"item_code": scope.item_code, "is_cancelled": 0,
 			**({"warehouse": scope.physical_warehouse} if scope.include_warehouse else {})},
 		fields=["name", "value_delta", "qty_basis", "reason_code", "prd_amount",
-			"inventory_portion", "expense_portion", "movement_event_id"],
+			"inventory_portion", "expense_portion", "movement_event_id", "source_detail_name"],
 		order_by="creation",
 	)
-	unreversed = [
-		e for e in candidates
-		if not frappe.db.exists(
-			"Inventory Valuation Event", {"reversal_of": e.name, "is_cancelled": 0}
-		)
-	]
+	# the original's row this row takes back, paired as the quantity check
+	# pairs it (cancellation.original_rows); its events first, the item's
+	# others only when it has none here
+	from periodic_valuation.periodic_moving_average.cancellation import event_taken, original_row_of
+
+	theirs = original_row_of(controller, sle.get("voucher_detail_no"))
+	candidates = [e for e in candidates if e.source_detail_name == theirs] or candidates
+	# an event may have been taken back in part by an earlier Cancellation:
+	# what is left of it is what is still to reverse (a value-only event is
+	# reversed whole, once)
+	unreversed = []
+	for e in candidates:
+		e.taken = event_taken(e) if flt(e.qty_basis) else frappe._dict(
+			share=1.0 if frappe.db.exists("Inventory Valuation Event", {"reversal_of": e.name, "is_cancelled": 0})
+			else 0.0, mirrored=0.0)
+		e.left = flt(flt(e.qty_basis) * (1 - e.taken.share), 6)
+		if e.taken.share < 1 - 1e-9:
+			unreversed.append(e)
 	if not unreversed:
 		if candidates:
 			frappe.throw(
@@ -1387,7 +1399,15 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	posting_date = sle.get("posting_date")
 	map_before = flt(ipb.moving_avg_price)
 	want = abs(flt(sle.get("actual_qty")))
-	orig = next((e for e in unreversed if flt(e.qty_basis) == want), unreversed[0])
+	orig = next((e for e in unreversed if flt(e.left - want, 6) == 0), unreversed[0])
+	if flt(orig.qty_basis) and flt(want - orig.left, 6) > 0:
+		# the document's own check (cancellation.validate_cancellation_quantities)
+		# refuses this at save; a kernel never takes back more than is left
+		frappe.throw(
+			_("{0} has {1} of {2} left to take back; this Cancellation row takes back {3}.").format(
+				original, orig.left, scope.item_code, want),
+			title=_("More Than the Original"),
+		)
 	# the mirror moves the cancelled quantity the opposite way to the
 	# ORIGINAL movement - read from that movement, never from the shape of
 	# the cancellation document: a copied Stock Entry carries the original's
@@ -1431,7 +1451,16 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	# the ledger and 5,000 to GL, and the resulting 2,000 gap made the
 	# reconciliation gate unpassable (MAT-STE-2026-00023).
 	share = (abs(qty) / flt(orig.qty_basis)) if flt(orig.qty_basis) else 1.0
-	value = r6(-flt(orig.value_delta) * share)
+	# a further Cancellation of the same event takes the next part: each
+	# amount is the rounded total up to and including this part less the
+	# rounded total before it, so the parts add up to the whole (`before`
+	# is 0 for the first, which leaves its figures as they always were)
+	before = orig.taken.mirrored
+
+	def part(amount, places=R):
+		return flt(flt(amount) * (before + share), places) - flt(flt(amount) * before, places)
+
+	value = part(-flt(orig.value_delta))
 	orig_qty = -qty  # the cancelled share of the original's SIGNED quantity
 
 	# A backdated original also posted a day-1 leg in the period it carried
@@ -1441,6 +1470,11 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	# the same share - otherwise the reversal leaves the price-difference
 	# leg behind with no transaction to explain it. Collected here, before
 	# the value floor below, because the floor has to see the whole mirror.
+	# Taken back in parts, the companions go in the same parts as the event
+	# they belong to: a companion already reversed counts only when every
+	# reversal of it is the part an earlier Cancellation of this original took.
+	earlier = set(frappe.get_all(controller.doctype, filters={"cancellation_against": original,
+		"is_cancellation": 1, "docstatus": 1, "name": ("!=", controller.name)}, pluck="name")) if before else set()
 	companions = [
 		c for c in frappe.get_all(
 			"Inventory Valuation Event",
@@ -1448,7 +1482,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 			fields=["name", "value_delta", "prd_amount", "expense_portion"],
 			order_by="creation",
 		)
-		if not frappe.db.exists("Inventory Valuation Event", {"reversal_of": c.name, "is_cancelled": 0})
+		if all(m in earlier for m in frappe.get_all("Inventory Valuation Event",
+			filters={"reversal_of": c.name, "is_cancelled": 0}, pluck="source_docname"))
 	]
 	if backdated and companions:
 		# a backdated original left its day-1 legs in the open period; they
@@ -1460,7 +1495,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		)
 	companion_value = 0.0
 	for c in companions:
-		c.mirror = r6(-flt(c.value_delta) * share)
+		c.mirror = part(-flt(c.value_delta))
 		companion_value = r6(companion_value + c.mirror)
 
 	# A cancellation nets the bucket the ORIGINAL event filled - it is never
@@ -1512,8 +1547,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		# take the cancelled share back out of it. receipt_value carried the
 		# GROSS receipt value for negative-stock receipts, with the PRD offset
 		# in prd_value - mirror both so the breakdown reverses exactly.
-		prd_share = r6(flt(orig.prd_amount) * share)
-		bucket_value = r6(flt(orig.value_delta) * share + prd_share)
+		prd_share = part(orig.prd_amount)
+		bucket_value = r6(part(orig.value_delta) + prd_share)
 		ipb.receipt_qty = r6(flt(ipb.receipt_qty) - orig_qty)
 		ipb.receipt_value = r6(flt(ipb.receipt_value) - bucket_value)
 		if prd_share:
@@ -1533,7 +1568,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	elif orig.reason_code == "issue" or orig.reason_code in RETURN_REASONS:
 		# the original filled (or, for a sales return, netted) the Out side
 		ipb.issue_qty = r6(flt(ipb.issue_qty) + orig_qty)
-		ipb.issue_value = r6(flt(ipb.issue_value) + r6(flt(orig.value_delta) * share))
+		ipb.issue_value = r6(flt(ipb.issue_value) + part(orig.value_delta))
 	elif qty > 0:
 		# transfers and other reasons keep the physical-direction fallback:
 		# their forward legs either touch no In/Out bucket (company-scope
@@ -1560,7 +1595,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		movement_reversal_of=orig_sme, stock_uom=sle.get("stock_uom"),
 		# the mirror's P&L side is the original's, reversed and scaled - the
 		# derivation cannot know it (reason is just "cancellation")
-		expense_portion=r2(-flt(orig.expense_portion) * share),
+		expense_portion=part(-flt(orig.expense_portion), 2),
 		prd_amount=r2(prd_floor),
 	)
 	companion_ives = []
@@ -1569,8 +1604,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 			scope, ipb, source=source, posting_date=posting_date,
 			movement_type=None, reason="cancellation", qty_delta=0, value_delta=c.mirror,
 			map_before=map_before, reversal_of=c.name, caused_by=ive,
-			expense_portion=r2(-flt(c.expense_portion) * share),
-			prd_amount=r2(-flt(c.prd_amount) * share),
+			expense_portion=part(-flt(c.expense_portion), 2),
+			prd_amount=part(-flt(c.prd_amount), 2),
 		)
 		companion_ives.append((c, c_ive))
 	scope.save(ipb, caused_by=ive, movement_event=sme, source=source)
@@ -1584,10 +1619,11 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 
 	row = source[2] if len(source) > 2 else None  # the cancellation row being posted
 	for c, c_ive in companion_ives:
-		post_gl(controller, posting_date, mirror_legs(c.name, share, inventory_account, controller, row), c_ive)
+		post_gl(controller, posting_date, mirror_legs(c.name, share, inventory_account, controller, row,
+			before=before), c_ive)
 	# mirror the original event's GL with swapped sides on the cancellation date,
 	# scaled to the share of the original this cancellation actually reverses
-	legs = mirror_legs(orig.name, share, inventory_account, controller, row)
+	legs = mirror_legs(orig.name, share, inventory_account, controller, row, before=before)
 	if prd_floor:
 		# cap the inventory credit at the covered value; the shortfall credits
 		# PRD (DR-44), on the same row. The offset side keeps the original's

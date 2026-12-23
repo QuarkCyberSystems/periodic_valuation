@@ -64,17 +64,19 @@ doc_events = {
 			"periodic_valuation.overrides.reversal_rate.restore_original_rates",
 			# a cancellation is never dated before the original (STD-014)
 			"periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date",
+			# ...and takes back at most what is left of each row (W11 F3)
+			"periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities",
 			# refuse at Save what the kernel refuses at Submit (STD-016)
 			"periodic_valuation.overrides.posting_guard.validate_posting_open",
 		],
 	},
-	"Purchase Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Delivery Note": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Sales Invoice": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Subcontracting Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	"Purchase Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	"Delivery Note": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	"Sales Invoice": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	"Subcontracting Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Landed Cost Voucher": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Purchase Invoice": {
-		"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"],
+		"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"],
 		"on_submit": "periodic_valuation.periodic_moving_average.invoice_diff.on_purchase_invoice_submit",
 		# the draft Accounting Ledger preview shows the final GL, ours included
 		"before_gl_preview": "periodic_valuation.periodic_moving_average.invoice_diff.preview_invoice_diff",

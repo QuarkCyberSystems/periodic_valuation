@@ -60,11 +60,15 @@ class ValuationLedgerAdapter(PostedNeverDeleted):
 
 	def _offers_cancellation(self, doc):
 		# never on a Cancellation document, never while one stands against the
-		# original - a draft included, since make_cancellation refuses a second
+		# original - a draft included, since make_cancellation refuses a second -
+		# unless it took back part of a receipt, a delivery or a stock entry and
+		# the rest can still go (can_take_back, D-123 amendment)
+		from periodic_valuation.periodic_moving_average.cancellation import can_take_back
+
 		return (
 			doc.doctype not in NOT_REVERSIBLE
 			and not doc.get("is_cancellation")
-			and not reversed_by(doc.doctype, doc.name, include_drafts=True)
+			and (not reversed_by(doc.doctype, doc.name, include_drafts=True) or can_take_back(doc.doctype, doc.name))
 		)
 
 	def can_cancel(self, doc):

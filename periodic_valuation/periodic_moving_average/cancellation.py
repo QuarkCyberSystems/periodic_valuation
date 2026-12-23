@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, nowdate
 
-from qcs_platform.core.reversal import reversed_by, reversed_ones
+from qcs_platform.core.reversal import reversed_ones
 
 # built as the native return: negative quantities and totals (STD-014)
 RETURN_SHAPED = ("Purchase Invoice", "Sales Invoice", "Purchase Receipt", "Delivery Note")
@@ -39,6 +39,18 @@ CANCELLABLE = (
 	"Landed Cost Voucher",
 	"Item Cost Adjustment",
 )
+# the documents whose rows carry quantities a Cancellation takes back
+QUANTITY_DOCTYPES = (
+	"Purchase Receipt",
+	"Delivery Note",
+	"Stock Entry",
+	"Purchase Invoice",
+	"Sales Invoice",
+	"Subcontracting Receipt",
+)
+# ...and those whose original may be taken back by more than one
+# Cancellation, each taking part of what is left (D-123 amendment)
+PARTIAL_DOCTYPES = ("Stock Entry", "Purchase Receipt", "Delivery Note")
 
 
 @frappe.whitelist()
@@ -61,7 +73,11 @@ def _make_cancellation(doctype, name, check_permission=True):
 		frappe.throw(_("Only submitted documents can be cancelled."))
 	if original.get("is_cancellation"):
 		frappe.throw(_("{0} is itself a Cancellation document.").format(name))
-	if reversed_by(doctype, name, include_drafts=True):
+	# one Cancellation at a time; after one that took back part of a receipt,
+	# a delivery or a stock entry, another may take back what is left (D-123
+	# amendment: an entry of no order can still be cancelled in part)
+	earlier = _cancellations(doctype, name, include_drafts=True)
+	if any(c.docstatus == 0 for c in earlier) or (earlier and doctype not in PARTIAL_DOCTYPES):
 		frappe.throw(
 			_("A Cancellation document already exists for {0}.").format(name),
 			title=_("Double Reversal Blocked"),
@@ -88,6 +104,8 @@ def _make_cancellation(doctype, name, check_permission=True):
 		cancellation = frappe.copy_doc(original)
 	cancellation.is_cancellation = 1
 	cancellation.cancellation_against = name
+	if earlier:
+		_trim_to_what_is_left(cancellation, original, [c.name for c in earlier])
 	cancellation.posting_date = nowdate()
 	_retype_reversal(cancellation)
 	if cancellation.meta.has_field("set_posting_time"):
@@ -296,3 +314,280 @@ def validate_cancellation_date(doc, method=None):
 			),
 			title=_("Cancellation Date Before Original"),
 		)
+
+
+# ------------------------------------------------- what is left to take back
+#
+# A Cancellation is an editable copy of its original (or the original's
+# return). A row may take back at most what of its original row is still
+# unreversed - and what is unreversed is read from the valuation events the
+# earlier Cancellations actually posted, never from their rows: a
+# Cancellation whose row says less than it reversed has taken back what it
+# reversed (UAT MAT-STE-2026-00023: its row reads 300 of an issue of 500 and
+# it reversed the whole 5,000; a standard cost Cancellation before
+# fix/cancellation-quantities reversed the whole issue whatever its row said).
+
+IVE = "Inventory Valuation Event"
+SR_FUTURE = "SR - Future"
+EPS = 1e-6
+# a reversing row's link to the row it undoes, when the Cancellation is the
+# native return of its original (core's return links); a Cancellation of a
+# return (DR-72) is the return's copy, whose links name the grand-original
+ROW_LINKS = ("purchase_receipt_item", "dn_detail", "delivery_note_item", "purchase_invoice_item",
+	"sales_invoice_item")
+# the quantity fields a Cancellation row is cut down by, each kept in
+# proportion (a return carries them negative, a copy positive)
+QTY_FIELDS = ("qty", "transfer_qty", "stock_qty", "received_qty", "received_stock_qty", "rejected_qty")
+
+
+def _cancellations(doctype, name, include_drafts=False, exclude=None):
+	"""The Cancellation documents standing against `name`, oldest first."""
+	filters = {"cancellation_against": name, "is_cancellation": 1, "docstatus": ("<", 2) if include_drafts else 1}
+	if exclude:
+		filters["name"] = ("!=", exclude)
+	return frappe.get_all(doctype, filters=filters, fields=["name", "docstatus"], order_by="creation asc")
+
+
+def stock_qty(row):
+	"""A row's quantity in the stock unit, unsigned."""
+	if row.doctype == "Stock Entry Detail":
+		q = flt(row.get("transfer_qty")) or flt(row.get("qty")) * flt(row.get("conversion_factor") or 1)
+	else:
+		q = flt(row.get("stock_qty")) or flt(row.get("qty")) * flt(row.get("conversion_factor") or 1)
+	return abs(flt(q, 6))
+
+
+def event_taken(event, exclude=None):
+	"""How much of valuation event `event` (a movement of an original
+	document) has been taken back, as a share of its quantity:
+	frappe._dict(share=..., mirrored=...).
+
+	`mirrored` is the share its exact reversals carry (the kernels' mirrors,
+	`reversal_of`); `share` adds what came back as SR - Future (DR-74: a
+	standard cost issue taken back in a later period, linked by reference,
+	less what of it was reversed in turn) and, when a reversal carried more
+	of the event's value than of its quantity - a Cancellation whose value
+	was reversed in full while its quantity says part - takes the value's
+	share. `exclude`: a document whose own reversals are left out."""
+	q = flt(event.get("qty_basis"))
+	if q <= 0:
+		return frappe._dict(share=0.0, mirrored=0.0)
+	mirrors = [m for m in frappe.get_all(IVE, filters={"reversal_of": event.name, "is_cancelled": 0},
+		fields=["qty_basis", "value_delta", "source_docname"]) if not exclude or m.source_docname != exclude]
+	returned = 0.0
+	for sr in frappe.get_all(IVE, filters={"reference_receipt_event": event.name, "std_trans": SR_FUTURE,
+			"is_cancelled": 0}, fields=["name", "qty_basis", "source_docname"]):
+		if exclude and sr.source_docname == exclude:
+			continue
+		undone = sum(flt(m.qty_basis) for m in frappe.get_all(IVE, filters={"reversal_of": sr.name,
+			"is_cancelled": 0}, fields=["qty_basis", "source_docname"]) if not exclude or m.source_docname != exclude)
+		returned += max(flt(sr.qty_basis) - undone, 0.0)
+	mirrored = sum(flt(m.qty_basis) for m in mirrors) / q
+	share = mirrored + returned / q
+	value = flt(event.get("value_delta"))
+	if mirrors and abs(value) >= 0.01:
+		by_value = -sum(flt(m.value_delta) for m in mirrors) / value
+		# each mirror's value is rounded to the cent: only an excess beyond
+		# that rounding says the value went back ahead of the quantity
+		if (by_value - mirrored) * abs(value) > 0.01 * len(mirrors):
+			share = max(share, by_value + returned / q)
+	return frappe._dict(share=min(flt(share, 9), 1.0), mirrored=min(flt(mirrored, 9), 1.0))
+
+
+def _row_events(doctype, original, detail):
+	"""The movement events the original's row posted (two for a transfer)."""
+	return frappe.get_all(IVE, filters={"source_doctype": doctype, "source_docname": original,
+		"source_detail_name": detail, "is_cancelled": 0, "qty_basis": (">", 0), "reversal_of": ("is", "not set")},
+		fields=["name", "qty_basis", "value_delta"])
+
+
+def row_left(doctype, original, row, exclude=None, _doc_taken=None):
+	"""What of the original's `row` is still unreversed:
+	frappe._dict(qty=..., left=..., taken=...), in the stock unit.
+
+	A row the valuation kernels posted answers from its events, the least
+	left of them (a transfer's two legs). A row they did not post (an item
+	core values, on the same document) answers from the rows of the
+	submitted Cancellations that take it back."""
+	events = _row_events(doctype, original, row.name)
+	if events:
+		qty = max(flt(e.qty_basis) for e in events)
+		left = min(flt(e.qty_basis) * (1 - event_taken(e, exclude).share) for e in events)
+	else:
+		qty = stock_qty(row)
+		taken = (_doc_taken if _doc_taken is not None else _taken_by_rows(doctype, original, exclude)).get(row.name, 0.0)
+		left = qty - taken
+	left = max(flt(left, 6), 0.0)
+	return frappe._dict(qty=qty, left=left if left > EPS else 0.0, taken=flt(qty - left, 6))
+
+
+def _taken_by_rows(doctype, original, exclude=None):
+	"""{original row: quantity} the rows of the submitted Cancellations take
+	back - for the rows no kernel posted, which have no events to read."""
+	taken = {}
+	doc = frappe.get_doc(doctype, original)
+	for c in _cancellations(doctype, original, exclude=exclude):
+		for row, theirs in original_rows(frappe.get_doc(doctype, c.name), doc, _rows_only=True):
+			if theirs is not None:
+				taken[theirs.name] = taken.get(theirs.name, 0.0) + stock_qty(row)
+	return taken
+
+
+def original_rows(cancellation, original=None, _rows_only=False):
+	"""[(row of `cancellation`, the original's row it takes back, or None)].
+
+	By a link where the row has one: a native return's row names the row it
+	returns; a Cancellation of a return names the grand-original's row, as
+	the return's own rows do. A copy has no link: its row pairs with the
+	original's row of the same item in the same place (warehouses), the one
+	whose remaining quantity is what the row takes back first, then the one
+	at the same position, then one that still holds the quantity. One
+	answer for the quantity check (validate) and both kernels, so the row
+	that is checked is the row that posts. `_rows_only`: rank by the
+	original rows' own quantities, for a Cancellation already submitted."""
+	original = original or frappe.get_doc(cancellation.doctype, cancellation.cancellation_against)
+	theirs = [r for r in original.get("items") or [] if r.get("item_code")]
+	by_name = {r.name: r for r in theirs}
+	held = {}
+
+	def left(r):
+		if r.name not in held:
+			held[r.name] = stock_qty(r) if _rows_only else row_left(
+				cancellation.doctype, original.name, r, exclude=cancellation.name, _doc_taken={}).left
+		return held[r.name]
+
+	claimed, pairs = {}, []
+	for row in cancellation.get("items") or []:
+		match = _linked(row, by_name, theirs)
+		if match is None:
+			want = stock_qty(row)
+			same = [r for r in theirs if r.item_code == row.item_code]
+			if same:
+				match = min(same, key=lambda r: (
+					not _same_place(r, row),
+					flt(left(r) - claimed.get(r.name, 0.0) - want, 6) != 0,
+					r.idx != row.idx,
+					flt(left(r) - claimed.get(r.name, 0.0) - want, 6) < 0,
+					r.idx,
+				))
+		if match is not None:
+			claimed[match.name] = claimed.get(match.name, 0.0) + stock_qty(row)
+		pairs.append((row, match))
+	return pairs
+
+
+def original_row_of(cancellation, detail):
+	"""The name of the original's row the Cancellation's row `detail` takes
+	back, or None (the kernels ask)."""
+	if not cancellation.get("cancellation_against") or not frappe.db.exists(
+			cancellation.doctype, cancellation.cancellation_against):
+		return None
+	# read once per posting: the pairing leaves this document's own
+	# reversals out, so the rows it posts first do not move it
+	key = tuple((r.name, stock_qty(r)) for r in cancellation.get("items") or [])
+	cached = cancellation.flags.get("original_rows")
+	if not cached or cached[0] != key:
+		cached = (key, {row.name: (theirs.name if theirs is not None else None)
+			for row, theirs in original_rows(cancellation)})
+		cancellation.flags.original_rows = cached
+	return cached[1].get(detail)
+
+
+def _linked(row, by_name, theirs):
+	for link in ROW_LINKS:
+		if row.get(link) and row.get(link) in by_name:
+			return by_name[row.get(link)]
+	for link in ROW_LINKS:
+		if row.get(link):
+			same = [r for r in theirs if r.get(link) == row.get(link) and r.item_code == row.item_code]
+			if same:
+				return next((r for r in same if r.idx == row.idx), same[0])
+	return None
+
+
+def _same_place(theirs, row):
+	fields = ("s_warehouse", "t_warehouse") if row.doctype == "Stock Entry Detail" else ("warehouse",)
+	return all((theirs.get(f) or None) == (row.get(f) or None) for f in fields)
+
+
+def validate_cancellation_quantities(doc, method=None):
+	"""validate: a Cancellation row takes back at most what of its original
+	row is still unreversed (W11 F3: an issue of 4 whose Cancellation row was
+	edited to 6 put 6 back, 2 of them from nothing, and credited the issue's
+	account 60 for a charge of 40). Refused before anything posts, for both
+	methods; the kernels pair the rows the same way (original_rows)."""
+	if not doc.get("is_cancellation") or not doc.get("cancellation_against") or doc.doctype not in QUANTITY_DOCTYPES:
+		return
+	if not frappe.db.exists(doc.doctype, doc.cancellation_against):
+		return
+	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
+	wanted = {}
+	for row, theirs in original_rows(doc, original):
+		if theirs is None or not stock_qty(row):
+			continue
+		w = wanted.setdefault(theirs.name, frappe._dict(theirs=theirs, qty=0.0, rows=[]))
+		w.qty += stock_qty(row)
+		w.rows.append(row)
+	by = None
+	for w in wanted.values():
+		state = row_left(doc.doctype, original.name, w.theirs, exclude=doc.name)
+		if flt(w.qty - state.left, 6) <= 0:
+			continue
+		if by is None:
+			by = [c.name for c in _cancellations(doc.doctype, original.name, exclude=doc.name)]
+		rows = ", ".join(str(r.idx) for r in w.rows)
+		uom = w.theirs.get("stock_uom") or ""
+		earlier = _(" ({0} already taken back by {1})").format(
+			frappe.bold(flt(state.taken, 6)), ", ".join(by)) if state.taken and by else ""
+		frappe.throw(
+			_("Row {0} of this Cancellation takes back {1} {2} of {3}, but row {4} of {5} has {6} of its {7} left to "
+				"take back{8}. A Cancellation takes back at most what is left of the row it cancels: set the row to "
+				"{6} or less.").format(
+				rows, frappe.bold(flt(w.qty, 6)), uom, w.theirs.item_code, w.theirs.idx, original.name,
+				frappe.bold(flt(state.left, 6)), flt(state.qty, 6), uom, earlier),
+			title=_("More Than the Original"),
+		)
+
+
+def can_take_back(doctype, name):
+	"""Can a Cancellation of `name` be made now? None stands (a draft
+	included), or, for a document taken back in part, something of it is
+	left (the platform's Create Cancellation offer asks)."""
+	earlier = _cancellations(doctype, name, include_drafts=True)
+	if not earlier:
+		return True
+	if any(c.docstatus == 0 for c in earlier) or doctype not in PARTIAL_DOCTYPES:
+		return False
+	original = frappe.get_doc(doctype, name)
+	taken = _taken_by_rows(doctype, name)
+	return any(row_left(doctype, name, r, _doc_taken=taken).left for r in original.get("items") or []
+		if r.get("item_code"))
+
+
+def _trim_to_what_is_left(cancellation, original, earlier):
+	"""A further Cancellation offers what is left of each row: a row with
+	nothing left goes, a row taken back in part keeps the rest. Refused
+	when nothing is left at all."""
+	taken = _taken_by_rows(original.doctype, original.name)
+	keep = []
+	for row, theirs in original_rows(cancellation, original):
+		if theirs is None:
+			keep.append(row)
+			continue
+		left = row_left(original.doctype, original.name, theirs, _doc_taken=taken).left
+		want = stock_qty(row)
+		if not left:
+			continue
+		if want and flt(want - left, 6) > 0:
+			factor = left / want
+			for f in QTY_FIELDS:
+				if row.meta.has_field(f) and flt(row.get(f)):
+					row.set(f, flt(flt(row.get(f)) * factor, row.precision(f) or 6))
+		keep.append(row)
+	if not any(r.get("item_code") for r in keep):
+		frappe.throw(
+			_("Everything of {0} has been taken back by {1}: there is nothing left to cancel.").format(
+				original.name, ", ".join(earlier)),
+			title=_("Double Reversal Blocked"),
+		)
+	cancellation.set("items", keep)
