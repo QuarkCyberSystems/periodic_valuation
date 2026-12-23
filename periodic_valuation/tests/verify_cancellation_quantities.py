@@ -375,6 +375,26 @@ def _map_two_rows(env):
 
 	frappe.db.rollback(save_point=SP)
 	frappe.db.savepoint(SP)
+	# two rows of one item and quantity on two accounts: the second, put in
+	# the first's place, has the first's quantity but not its account
+	it = env.item("_CQ-MAP-ROWS")
+	_map_pr(env, it, 20, 10)
+	other = frappe.get_cached_value("Company", env.company, "default_expense_account")
+	issue = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": 2, "s_warehouse": env.wh},
+			{"item_code": it, "qty": 2, "s_warehouse": env.wh, "expense_account": other}]})
+	issue.insert(ignore_permissions=True)
+	issue.submit()
+	c = _make("Stock Entry", issue.name)
+	c.items = [c.items[1]]
+	c.items[0].idx = 1
+	ok, msg = _refused(lambda: c.save(ignore_permissions=True), "is not row 1 of")
+	check("MAP rows: the second of two equal rows on another account, put in the first's place, is refused at save",
+		ok and _posted(c.name) == 0, msg)
+
+	frappe.db.rollback(save_point=SP)
+	frappe.db.savepoint(SP)
 	it, issue = entry((4, 6))
 	c = _make("Stock Entry", issue.name)
 	c.items[1].qty = 2
