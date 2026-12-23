@@ -1460,6 +1460,10 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	def part(amount, places=R):
 		return flt(flt(amount) * (before + share), places) - flt(flt(amount) * before, places)
 
+	# the balance moves at full precision, which keeps the moving average where
+	# it was; a later part's event carries its GL's cent figure (below), so the
+	# events still add up to the GL (period_close.assert_event_gl_identity)
+
 	value = part(-flt(orig.value_delta))
 	orig_qty = -qty  # the cancelled share of the original's SIGNED quantity
 
@@ -1591,7 +1595,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	sme, ive = write_events(
 		scope, ipb, source=source, posting_date=posting_date,
 		movement_type="cancellation", reason="cancellation", qty_delta=qty,
-		value_delta=value, map_before=map_before, reversal_of=orig.name,
+		value_delta=r2(part(-flt(orig.value_delta), 2) - prd_floor) if before else value,
+		map_before=map_before, reversal_of=orig.name,
 		movement_reversal_of=orig_sme, stock_uom=sle.get("stock_uom"),
 		# the mirror's P&L side is the original's, reversed and scaled - the
 		# derivation cannot know it (reason is just "cancellation")
@@ -1602,7 +1607,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	for c in companions:
 		__, c_ive = write_events(
 			scope, ipb, source=source, posting_date=posting_date,
-			movement_type=None, reason="cancellation", qty_delta=0, value_delta=c.mirror,
+			movement_type=None, reason="cancellation", qty_delta=0,
+			value_delta=part(-flt(c.value_delta), 2) if before else c.mirror,
 			map_before=map_before, reversal_of=c.name, caused_by=ive,
 			expense_portion=part(-flt(c.expense_portion), 2),
 			prd_amount=part(-flt(c.prd_amount), 2),

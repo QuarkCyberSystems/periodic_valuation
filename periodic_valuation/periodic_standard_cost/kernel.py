@@ -527,10 +527,11 @@ def _post_cancellation_std(controller, engine, sle, period):
 	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company), share=share,
 		before=before)
 	if qty and primaries and primaries[0].std_trans != "TR":
-		_revalue_returned_quantity(engine, sle, source, primaries[0], qty, cd, mirror_period)
+		_revalue_returned_quantity(engine, sle, source, primaries[0], qty, cd, mirror_period,
+			prior=-flt(primaries[0].qty_adj) * before)
 
 
-def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period):
+def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period, prior=0.0):
 	"""Client ticket STD-017 (12/10/2026; DR-66): after the exact reversal at
 	the original standard cost, the books stand where they would had the
 	document never been posted.
@@ -549,7 +550,12 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	reversal, the reversed bridges and companions, a release switch's
 	give-back - so nothing is given back twice whichever of them it has. It
 	used to add up the standards' differences case by case, and each kind of
-	bridge it did not name came back twice or not at all."""
+	bridge it did not name came back twice or not at all.
+
+	`prior`: what earlier Cancellations of the same row took back (signed as
+	`qty`). Each figure of this part is then the rounded one up to `prior +
+	qty` less the rounded one up to `prior`, so the parts come to the cent
+	of one whole Cancellation."""
 	from periodic_valuation.shared.periods import get_period
 
 	company, today = engine.company, current_period_day(engine.company)
@@ -559,6 +565,11 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	# transfer variance (DR-77): it comes back from there
 	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
 	charged = _charged_to_consumption(engine, orig) if issue_family else {}
+
+	def priced(rate):
+		if not prior:
+			return qty * rate
+		return r2((prior + qty) * rate) - r2(prior * rate)
 
 	def post(trans, day, amount, to_target=None):
 		amount = r2(amount)
@@ -582,12 +593,12 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	done = (0, 0)
 	for period, day, label in stages:
 		month = (int(period.period_year), int(period.period_month))
-		post("REV out Reverse", day, qty * sum(v for m, v in charged.items() if done < m <= month), to_target=moved_to)
+		post("REV out Reverse", day, priced(sum(v for m, v in charged.items() if done < m <= month)), to_target=moved_to)
 		# a month's standard is the one in force at its end; the current month's,
 		# the one in force today (a release switch changed it inside the month)
 		at = today if month == (today.year, today.month) else frappe.utils.get_last_day(f"{month[0]}-{month[1]:02d}-01")
 		standard = flt(get_active_standard_cost(company, engine.item_code, engine.physical_warehouse, at).standard_cost)
-		post(label, day, qty * standard - _stock_effect(engine, source, month))
+		post(label, day, priced(standard) - _stock_effect(engine, source, month))
 		done = month
 
 

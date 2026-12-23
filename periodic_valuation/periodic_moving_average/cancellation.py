@@ -348,6 +348,11 @@ def _cancellations(doctype, name, include_drafts=False, exclude=None):
 	return frappe.get_all(doctype, filters=filters, fields=["name", "docstatus"], order_by="creation asc")
 
 
+def _n(x):
+	"""A quantity as people write it: 4, 0.5, 1,250."""
+	return f"{flt(x, 6):,.6f}".rstrip("0").rstrip(".")
+
+
 def stock_qty(row):
 	"""A row's quantity in the stock unit, unsigned."""
 	if row.doctype == "Stock Entry Detail":
@@ -538,13 +543,13 @@ def validate_cancellation_quantities(doc, method=None):
 		rows = ", ".join(str(r.idx) for r in w.rows)
 		uom = w.theirs.get("stock_uom") or ""
 		earlier = _(" ({0} already taken back by {1})").format(
-			frappe.bold(flt(state.taken, 6)), ", ".join(by)) if state.taken and by else ""
+			frappe.bold(_n(state.taken)), ", ".join(by)) if state.taken and by else ""
 		frappe.throw(
-			_("Row {0} of this Cancellation takes back {1} {2} of {3}, but row {4} of {5} has {6} of its {7} left to "
-				"take back{8}. A Cancellation takes back at most what is left of the row it cancels: set the row to "
-				"{6} or less.").format(
-				rows, frappe.bold(flt(w.qty, 6)), uom, w.theirs.item_code, w.theirs.idx, original.name,
-				frappe.bold(flt(state.left, 6)), flt(state.qty, 6), uom, earlier),
+			_("Row {0} of this Cancellation takes back {1} {2} of {3}, but row {4} of {5} has {6} of its {7} {2} left "
+				"to take back{8}. A Cancellation takes back at most what is left of the row it cancels: set the row to "
+				"{9} or less.").format(
+				rows, frappe.bold(_n(w.qty)), uom, w.theirs.item_code, w.theirs.idx, original.name,
+				frappe.bold(_n(state.left)), _n(state.qty), earlier, _n(state.left)),
 			title=_("More Than the Original"),
 		)
 
