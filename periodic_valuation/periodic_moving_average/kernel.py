@@ -1468,10 +1468,14 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	# amount is the rounded total up to and including this part less the
 	# rounded total before it, so the parts add up to the whole (`before`
 	# is 0 for the first, which leaves its figures as they always were)
-	before = orig.taken.mirrored
+	# shares from quantities: this part's `upto` is the next part's `before`
+	# to the last digit
+	q = flt(orig.qty_basis)
+	before = orig.taken.mirrored_qty / q if q else 0.0
+	upto = flt(orig.taken.mirrored_qty + abs(qty), 6) / q if q and before else share
 
 	def part(amount, places=R):
-		return flt(flt(amount) * (before + share), places) - flt(flt(amount) * before, places)
+		return flt(flt(amount) * upto, places) - flt(flt(amount) * before, places)
 
 	# the balance moves at full precision, which keeps the moving average where
 	# it was; a later part's event and stock ledger row carry its GL's cent
@@ -1608,7 +1612,12 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	_guard_positive_value(ipb, scope.item_code, "cancellation")
 
 	event_value = r2(part(-flt(orig.value_delta), 2) - prd_floor) if before else value
-	sle_value = r2(event_value + sum(c.event_value for c in companions)) if before else r6(value + companion_value)
+	# a part's stock ledger row is the sum of its events' cent figures, each
+	# its GL's: rounding the sum of their full-precision values lost a cent
+	# where a companion came with the movement (W11 review M-1); a whole
+	# Cancellation posts as always
+	sle_value = r2(r2(event_value) + sum(r2(c.event_value) for c in companions)) if (before or share < 1) \
+		else r6(value + companion_value)
 	orig_sme = frappe.db.get_value("Inventory Valuation Event", orig.name, "movement_event_id")
 	sme, ive = write_events(
 		scope, ipb, source=source, posting_date=posting_date,
@@ -1632,9 +1641,9 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		)
 		companion_ives.append((c, c_ive))
 	scope.save(ipb, caused_by=ive, movement_event=sme, source=source)
-	note_taken(controller, orig.name, share if flt(orig.qty_basis) else 1.0)
+	note_taken(controller, orig.name, abs(qty), q)
 	for c in companions:
-		note_taken(controller, c.name, 1.0)
+		note_taken(controller, c.name, 0, 0)
 	if not backdated:
 		mirrored_sle = dict(sle)
 		mirrored_sle["actual_qty"] = qty
@@ -1646,10 +1655,10 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	row = source[2] if len(source) > 2 else None  # the cancellation row being posted
 	for c, c_ive in companion_ives:
 		post_gl(controller, posting_date, mirror_legs(c.name, share, inventory_account, controller, row,
-			before=before), c_ive)
+			before=before, upto=upto), c_ive)
 	# mirror the original event's GL with swapped sides on the cancellation date,
 	# scaled to the share of the original this cancellation actually reverses
-	legs = mirror_legs(orig.name, share, inventory_account, controller, row, before=before)
+	legs = mirror_legs(orig.name, share, inventory_account, controller, row, before=before, upto=upto)
 	if prd_floor:
 		# cap the inventory credit at the covered value; the shortfall credits
 		# PRD (DR-44), on the same row. The offset side keeps the original's

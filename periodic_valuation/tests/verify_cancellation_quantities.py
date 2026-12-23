@@ -644,10 +644,14 @@ def _map_backdated_parts(env):
 	(M-1: the stock ledger of the later parts carries the cent its event and
 	GL carry)."""
 	def build():
+		# the open month is emptied at its own average (15.025), so the issue
+		# of 6 carried into it at the previous month's 10.01 is re-priced
+		# there on day 1: a companion of -30.09, a sixth of which is no cent
 		prev = _map_previous_period(env)
 		it = env.item("_CQ-MAP-BD")
 		_map_pr_on(env, it, 10, 10.01, add_days(prev, 1))
-		_map_pr_on(env, it, 10, 20.03, getdate(nowdate()))
+		_map_pr_on(env, it, 10, 20.04, getdate(nowdate()))
+		_se(env.company, "Material Issue", it, 20, env.wh)
 		return it, _se(env.company, "Material Issue", it, 6, env.wh, posting_date=add_days(prev, 5))
 
 	frappe.db.savepoint("cq_bd")

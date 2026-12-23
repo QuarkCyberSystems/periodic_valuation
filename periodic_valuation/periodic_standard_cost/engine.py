@@ -1350,7 +1350,7 @@ class StdEngine:
 
 	# ------------------------------------------------- exact reversal (Phase 4)
 	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None, correct_settled=True,
-			share=1.0, before=0.0):
+			share=1.0, before=0.0, upto=None):
 		"""EXACT_REVERSAL_WITH_REFERENCE (client appendix, reversal matrix).
 
 		Measured entirely from the ORIGINAL event (original SC, original
@@ -1363,23 +1363,25 @@ class StdEngine:
 
 		`share` of the event is reversed, `before` of it having been reversed
 		by earlier Cancellations (a Cancellation that takes back part of a
-		row, D-123 amendment): each total is the rounded figure up to
-		`before + share` less the rounded figure up to `before`, so the parts
-		add up to the event. The whole event is share 1, before 0.
+		row, D-123 amendment): each total is the rounded figure up to `upto`
+		(`before + share`, given from the quantities by the caller) less the
+		rounded figure up to `before`, so the parts add up to the event. The
+		whole event is share 1, before 0.
 		"""
 		orig = frappe.get_doc("Inventory Valuation Event", original_name)
 		if not before and frappe.db.exists("Inventory Valuation Event",
 				{"reversal_of": original_name, "is_cancelled": 0}):
 			frappe.throw(_("{0} is already reversed.").format(original_name),
 				title=_("Double Reversal Blocked"))
-		if flt(before + share, 9) > 1:
+		upto = before + share if upto is None else upto
+		if flt(upto, 9) > 1:
 			frappe.throw(_("{0} has {1} of its quantity left to reverse, less than this Cancellation takes back.").format(
 				original_name, flt(abs(flt(orig.qty_adj)) * (1 - before), 6)), title=_("More Than the Original"))
 
 		def part(amount):
 			if share == 1 and not before:
 				return flt(amount)
-			return flt(flt(amount) * (before + share), 2) - flt(flt(amount) * before, 2)
+			return flt(flt(amount) * upto, 2) - flt(flt(amount) * before, 2)
 
 		locked = self.is_period_locked(orig.period_year, orig.period_month)
 		from periodic_valuation.shared.periods import current_period_day
@@ -1398,7 +1400,8 @@ class StdEngine:
 		from periodic_valuation.shared.event_gl import mirror_legs, post_event_gl
 
 		gl_map = post_event_gl(
-			mirror, mirror_legs(original_name, share, "", source, source[2] if len(source) > 2 else None, before=before),
+			mirror, mirror_legs(original_name, share, "", source, source[2] if len(source) > 2 else None, before=before,
+				upto=upto),
 			posting_date=pst,
 			voucher=(source[0], source[1]), company=self.company,
 			remarks=_("Exact reversal of {0}").format(original_name),
@@ -1413,7 +1416,8 @@ class StdEngine:
 			mirror.value_delta = r2(stock_net)
 
 		if locked and correct_settled:
-			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date, share=share, before=before)
+			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date, share=share, before=before,
+				upto=upto)
 		return mirror
 
 	def cost_changes_since(self, event):
@@ -1433,7 +1437,8 @@ class StdEngine:
 				changes[month] = changes.get(month, 0.0) + change[1] - change[2]
 		return changes
 
-	def correct_settled_consumption(self, originals, source, posting_date, entry_date=None, share=1.0, before=0.0):
+	def correct_settled_consumption(self, originals, source, posting_date, entry_date=None, share=1.0, before=0.0,
+			upto=None):
 		"""A document of a settled month is reversed in a later one: the
 		consumption share of the variance its settlement booked (COGS
 		Adjustment) was worked out with the document in it.
@@ -1478,7 +1483,8 @@ class StdEngine:
 		if share == 1 and not before:
 			consumed = self._consumed_without(originals, primary, settled, changes, 1)
 		else:
-			consumed = r2(self._consumed_without(originals, primary, settled, changes, before + share))
+			consumed = r2(self._consumed_without(originals, primary, settled, changes,
+				before + share if upto is None else upto))
 			if before:
 				consumed -= r2(self._consumed_without(originals, primary, settled, changes, before))
 		consumed = r2(consumed)

@@ -422,9 +422,13 @@ def ledger(doctype, original, exclude=None):
 		ms = by.get(e.name, [])
 		q = flt(e.qty_basis)
 		if q <= 0:
-			taken[e.name] = frappe._dict(share=1.0 if ms else 0.0, mirrored=1.0 if ms else 0.0)
+			taken[e.name] = frappe._dict(share=1.0 if ms else 0.0, mirrored=1.0 if ms else 0.0, mirrored_qty=0.0)
 			continue
-		mirrored = sum(flt(m.qty_basis) for m in ms) / q
+		# the quantity, not its share: a part's amounts are rounded at
+		# (taken + this) / qty and at taken / qty, and the next part must meet
+		# the same figures to the last digit to add up (`mirrored_qty`)
+		mirrored_qty = flt(sum(flt(m.qty_basis) for m in ms), 6)
+		mirrored = mirrored_qty / q
 		share = mirrored + back.get(e.name, 0.0) / q
 		value = flt(e.value_delta)
 		if ms and abs(value) >= 0.01:
@@ -433,7 +437,7 @@ def ledger(doctype, original, exclude=None):
 			# that rounding says the value went back ahead of the quantity
 			if (by_value - mirrored) * abs(value) > 0.01 * len(ms):
 				share = max(share, by_value + back.get(e.name, 0.0) / q)
-		taken[e.name] = frappe._dict(share=min(flt(share, 9), 1.0), mirrored=min(flt(mirrored, 9), 1.0))
+		taken[e.name] = frappe._dict(share=min(share, 1.0), mirrored=min(mirrored, 1.0), mirrored_qty=mirrored_qty)
 	return frappe._dict(events=events, taken=taken,
 		reversed_by={k: [m.source_docname for m in v] for k, v in by.items()})
 
@@ -526,20 +530,25 @@ def taken_state(cancellation):
 
 
 def taken_of(cancellation, event):
-	"""frappe._dict(share, mirrored) of an original event, this document's
-	parts posted so far included."""
+	"""frappe._dict(share, mirrored, mirrored_qty) of an original event, this
+	document's parts posted so far included."""
 	t = taken_state(cancellation).taken.get(event)
-	return frappe._dict(t) if t else frappe._dict(share=0.0, mirrored=0.0)
+	return frappe._dict(t) if t else frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0)
 
 
-def note_taken(cancellation, event, share, mirrored=True):
-	"""This document has taken back `share` of `event` (an exact reversal, or
-	an SR - Future when not `mirrored`)."""
+def note_taken(cancellation, event, qty, of, mirrored=True):
+	"""This document has taken back `qty` of `event`'s `of` (an exact
+	reversal, or an SR - Future when not `mirrored`); `of` 0: a value-only
+	event, taken whole."""
 	state = taken_state(cancellation)
-	t = state.taken.setdefault(event, frappe._dict(share=0.0, mirrored=0.0))
-	t.share = min(flt(t.share + share, 9), 1.0)
-	if mirrored:
-		t.mirrored = min(flt(t.mirrored + share, 9), 1.0)
+	t = state.taken.setdefault(event, frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0))
+	if not of:
+		t.share = t.mirrored = 1.0
+	else:
+		t.share = min(t.share + qty / of, 1.0)
+		if mirrored:
+			t.mirrored_qty = flt(t.mirrored_qty + qty, 6)
+			t.mirrored = min(t.mirrored_qty / of, 1.0)
 	state.drawn.add(event)
 
 
