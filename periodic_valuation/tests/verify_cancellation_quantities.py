@@ -350,6 +350,12 @@ def _map_transfer_parts(env):
 			ignore_permissions=True)
 	it = env.item("_CQ-MAP-TRF")
 	_map_pr(env, it, 10, 10)
+	whole = make_transfer(it, 3, env.wh, w2)
+	c0 = _save_submit(_make("Stock Entry", whole.name))
+	check("MAP transfer whole: its Cancellation moves the 3 back, even with the target's name first (10 / 0)",
+		(_bin(it, env.wh), _bin(it, w2)) == (10, 0) and sorted(_sle(c0.name)) == [(-3, 0), (3, 0)],
+		(_bin(it, env.wh), _bin(it, w2), frappe.db.sql("""SELECT warehouse, actual_qty FROM `tabStock Ledger Entry`
+			WHERE voucher_no = %s""", c0.name)))
 	t = make_transfer(it, 3, env.wh, w2)
 	c = _save_submit(_set_qty(_make("Stock Entry", t.name), 2))
 	check("MAP transfer part 1: 2 of 3 back - 9 / 1 in the two warehouses",

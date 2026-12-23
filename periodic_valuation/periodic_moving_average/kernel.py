@@ -1367,7 +1367,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 			"item_code": scope.item_code, "is_cancelled": 0,
 			**({"warehouse": scope.physical_warehouse} if scope.include_warehouse else {})},
 		fields=["name", "value_delta", "qty_basis", "reason_code", "prd_amount",
-			"inventory_portion", "expense_portion", "movement_event_id", "source_detail_name"],
+			"inventory_portion", "expense_portion", "movement_event_id", "source_detail_name", "warehouse"],
 		order_by="creation",
 	)
 	# the original's row this row takes back, paired as the quantity check
@@ -1399,13 +1399,16 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	posting_date = sle.get("posting_date")
 	map_before = flt(ipb.moving_avg_price)
 	want = abs(flt(sle.get("actual_qty")))
-	# the event whose remaining quantity is this row's, else one that still
-	# holds it; one this Cancellation has already drawn on (a transfer's
-	# other leg, the same row) last
+	# the event of this leg's warehouse (a company-scope transfer's two legs
+	# are events of one row: paired by quantity alone, a Cancellation whose
+	# target warehouse sorts before its source took the out-leg's event on
+	# the target's row and moved the stock a second time the same way); then
+	# one this Cancellation has not drawn on; then the one whose remaining
+	# quantity is this row's, else one that still holds it
 	drawn = set(frappe.get_all("Inventory Valuation Event", filters={"source_docname": controller.name,
 		"reversal_of": ("in", [e.name for e in unreversed]), "is_cancelled": 0}, pluck="reversal_of"))
-	orig = min(unreversed, key=lambda e: (e.name in drawn, flt(e.left - want, 6) != 0, flt(e.left - want, 6) < 0,
-		unreversed.index(e)))
+	orig = min(unreversed, key=lambda e: ((e.warehouse or "") != (sle.get("warehouse") or ""), e.name in drawn,
+		flt(e.left - want, 6) != 0, flt(e.left - want, 6) < 0, unreversed.index(e)))
 	if flt(orig.qty_basis) and flt(want - orig.left, 6) > 0:
 		# the document's own check (cancellation.validate_cancellation_quantities)
 		# refuses this at save; a kernel never takes back more than is left
