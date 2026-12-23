@@ -206,6 +206,7 @@ def _moving_average():
 	_case(_map_partial_in_step, env)
 	_case(_map_stock_entry, env)
 	_case(_map_thirds, env)
+	_case(_map_two_rows, env)
 	_case(_map_delivery, env)
 	_case(_map_receipt, env)
 	_case(_map_un_return, env)
@@ -305,6 +306,35 @@ def _map_thirds(env):
 		and all(abs(x - whole / 3) < 0.01 for x in legs) and legs == events, (whole, legs, events))
 	check("MAP thirds: the issue and its three Cancellations net to nothing", _gl(issue.name, *parts) == {},
 		_gl(issue.name, *parts))
+
+
+def _map_two_rows(env):
+	"""Rows pair by what they take back, not by position: a Cancellation
+	that left out the first of two rows of one item takes back the second,
+	and the next one the first."""
+	it = env.item("_CQ-MAP-ROWS")
+	_map_pr(env, it, 20, 10)
+	issue = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": q, "s_warehouse": env.wh} for q in (1, 2)]})
+	issue.insert(ignore_permissions=True)
+	issue.submit()
+	c = _make("Stock Entry", issue.name)
+	c.items = [c.items[1]]
+	c.items[0].idx = 1
+	_save_submit(c)
+	second = _ives(c.name)
+	check("MAP rows: a Cancellation of the second row only (as row 1) takes back that row's 2",
+		_sle(c.name) == [(2, 20)] and len(second) == 1
+		and frappe.db.get_value("Inventory Valuation Event", second[0].reversal_of, "source_detail_name")
+		== issue.items[1].name, (_sle(c.name), second))
+	c2 = _make("Stock Entry", issue.name)
+	check("MAP rows: the next Cancellation offers the first row, 1", [flt(r.qty) for r in c2.items] == [1],
+		[flt(r.qty) for r in c2.items])
+	_save_submit(c2)
+	ok, msg = _refused(lambda: _make("Stock Entry", issue.name), "nothing left to cancel")
+	check("MAP rows: then nothing is left, the issue nets to nothing",
+		ok and _gl(issue.name, c.name, c2.name) == {} and _bin(it, env.wh) == 20, msg)
 
 
 def _map_delivery(env):
