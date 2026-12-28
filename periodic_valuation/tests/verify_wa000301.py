@@ -151,3 +151,7 @@ def run(commit=False):
 	frappe.db.commit() if (commit and not failed) else frappe.db.rollback()
 	if failed:
 		print("STILL FAILING: " + "; ".join(x[0] for x in failed))
+	if failed:
+		# a red is red by exit code, as in every other suite
+		raise AssertionError(f"{len(failed)} check(s) failed: " + "; ".join(
+			str(x[0]) if isinstance(x, (list, tuple)) else str(x) for x in failed))

@@ -217,7 +217,9 @@ def run():
 			_pr([_row(MAP_ITEM, 10, 5), _row(asset_item, 1, 5000, asset_location=tc._location())]), assets_reversed)
 
 		# an asset row is reversed whole: a Cancellation edited to give back
-		# part of it is refused, and the receipt's assets stand
+		# part of it is refused, and the receipt's assets stand. A receipt is
+		# taken back whole or not at all, so periodic_valuation refuses it at
+		# save, before asset_enterprise's own refusal at submit is reached
 		from periodic_valuation.periodic_moving_average.cancellation import make_cancellation
 
 		frappe.db.savepoint("mix_part")
@@ -229,14 +231,16 @@ def run():
 			for row in part.items:
 				if row.item_code == asset_item:
 					row.qty = row.received_qty = -1
-			part.save(ignore_permissions=True)
 			try:
+				part.save(ignore_permissions=True)
 				part.submit()
 				check("PR routed + asset row: a partial reversal of the asset row is refused", False, "submitted")
 			except frappe.ValidationError as e:
 				standing = frappe.db.count("Asset", {"purchase_receipt": pr.name, "docstatus": 1})
-				check("PR routed + asset row: a partial reversal of the asset row is refused, the assets stand",
-					"reversal must carry the whole row" in str(e) and standing == 2, f"{standing} standing; {str(e)[:120]}")
+				said = str(e)
+				check("PR routed + asset row: a partial reversal of the asset row is refused at save, the assets stand",
+					"taken back whole or not at all" in said and "Purchase Return" in said and standing == 2,
+					f"{standing} standing; {said[:160]}")
 		except Exception as e:  # noqa
 			check("PR routed + asset row: partial reversal case ran", False, str(e)[:200])
 		finally:
@@ -376,4 +380,8 @@ def run():
 	print(f"\nmixed-voucher smoke: {len(smoke_kernel.CHECKS) - len(failed)}/{len(smoke_kernel.CHECKS)} passed")
 	# the company flag was restored in-transaction above; nothing here persists
 	frappe.db.rollback()
+	if failed:
+		# a red is red by exit code, as in every other suite
+		raise AssertionError(f"{len(failed)} check(s) failed: " + "; ".join(
+			str(x[0]) if isinstance(x, (list, tuple)) else str(x) for x in failed))
 	return not failed
