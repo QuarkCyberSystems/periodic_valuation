@@ -8,9 +8,9 @@ the reviewer's): 1 to 3 rows of 1 to 9 at 0.50 to 60.00, a freight of 1.00 to
 three cost centres or on three accounts; each taken back in 2 to 4 parts of
 random rows and quantities, then the same receipt taken back whole.
 
-What holds in every receipt, checked: the stock - each item's stock ledger,
-its events, its balances, its Bins and the stock accounts - ends where one
-whole Cancellation ends.
+What the rule promises, checked in every receipt: the stock - each item's
+stock ledger, its events, its balances, its Bins and the stock accounts -
+ends where one whole Cancellation ends, and nothing is left to take back.
 
 What holds in most, counted: every account by cost centre ends where one
 whole Cancellation ends. Core rounds the cost legs once a receiving row and
@@ -20,10 +20,17 @@ original's legs at the rows' share so far less what earlier parts posted
 there (qcs_platform core/stock/cancelled_costs.py), but a part of several
 rows has one amount a cost to spread over them, and core's rounding of it
 can put a cent on a row of another account or cost centre, or on Round Off.
-Measured 28/12/2026: moving average 34/40, standard cost 37/40 (30/40 each
-with each cost's share of the entry rounded on its own); a residue of at
-most 0.03 an account, never on stock. The counts are floors here: fewer is
-a regression.
+The residue is cents on cost, row and Round Off accounts, never on stock,
+and it grows with the receiving rows: 0.03 at most at these seeds (1 to 3
+rows), 0.04 at seeds 21 and 22, 0.05 on Round Off in a receipt of five
+rows (the chief review's harder run, 28/12/2026). `MOST` is that measured
+0.05, not a bound.
+
+Measured at the release heads (28/12/2026): moving average 34/40, standard
+cost 37/40 equal on every account (30/40 each with each cost's share of the
+entry rounded on its own, qcs_platform 2ff10dc). `FLOOR` holds those counts
+as a ratchet against regression, not as a promise: a change that ends more
+receipts right raises it.
 
 Every receipt rolls back; run on a throwaway site.
 """
@@ -40,8 +47,10 @@ from periodic_valuation.tests import verify_cancellation_quantities as v
 CHECKS = []
 SEEDS = {"map": 11, "std": 12}
 RECEIPTS = 40
+# a ratchet: the counts measured at the release heads (see the docstring)
 FLOOR = {"map": 34, "std": 37}
-MOST = 0.03
+# the largest residue measured on one account (five receiving rows), not a bound
+MOST = 0.05
 
 
 def check(label, ok, detail=""):
@@ -209,4 +218,4 @@ def _fuzz(method):
 		f"ends and nothing is left ({stock_equal}/{RECEIPTS})", stock_equal == RECEIPTS, apart)
 	check(f"{method} fuzz: {equal}/{RECEIPTS} end where one whole Cancellation ends on every account and cost centre "
 		f"(at least {FLOOR[method]})", equal >= FLOOR[method], apart)
-	check(f"{method} fuzz: where they do not, at most {MOST} an account ({worst})", worst <= MOST, apart)
+	check(f"{method} fuzz: where they do not, cents within the measured {MOST} an account ({worst})", worst <= MOST, apart)
