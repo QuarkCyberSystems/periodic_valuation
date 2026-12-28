@@ -60,11 +60,15 @@ class ValuationLedgerAdapter(PostedNeverDeleted):
 
 	def _offers_cancellation(self, doc):
 		# never on a Cancellation document, never while one stands against the
-		# original - a draft included, since make_cancellation refuses a second
+		# original - a draft included, since make_cancellation refuses a second -
+		# unless it took back part of a receipt, a delivery or a stock entry and
+		# the rest can still go (can_take_back, D-123 amendment)
+		from periodic_valuation.periodic_moving_average.cancellation import can_take_back
+
 		return (
 			doc.doctype not in NOT_REVERSIBLE
 			and not doc.get("is_cancellation")
-			and not reversed_by(doc.doctype, doc.name, include_drafts=True)
+			and (not reversed_by(doc.doctype, doc.name, include_drafts=True) or can_take_back(doc.doctype, doc.name))
 		)
 
 	def can_cancel(self, doc):
@@ -194,8 +198,14 @@ PLATFORM_CONTRACT = "0.2"
 # P10 (net returns): the un-return (DR-72) needs core's returned-quantity maps signed
 # handover_receiver: a cost allocation run pushes Material positions to the Item Cost Adjustment (CAR-38)
 # posting_guards (D-118 (1)): the no-manual-drift rule runs on accounting-event postings too
+# cancelled_costs_in_parts (D-127): a Stock Entry with Additional Costs is taken back in
+# parts, and the platform gives each part its share of every cost; before it a part's
+# costs were rounded on their own (76.65 back of 76.67, 0.02 left on the row's account)
+# cancellation_mirror: a document carrying the reversal pair is refused at save unless it is
+# its original's Cancellation (validate_cancellation_quantities), by the platform's one test
 REQUIRES = (
 	"P1", "P2", "P2b", "P4", "P6", "P10", "bases:valuation_sockets", "handover_source", "handover_receiver", "posting_guards",
+	"cancelled_costs_in_parts", "cancellation_mirror",
 )
 
 

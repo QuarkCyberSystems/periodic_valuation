@@ -283,7 +283,9 @@ def _cancellations(env, issue, lcv):
 def _partial_cancellation(env, make_cancellation):
 	"""A Cancellation whose first row was removed before submit: the
 	remaining row's mirror lands on that row - paired by the row being
-	posted, never by position."""
+	posted. The row keeps its place (idx 2): a Cancellation row is the
+	original's row in its own place, and one renumbered into another's place
+	is refused (verify_cancellation_quantities)."""
 	expense = frappe.get_cached_value("Company", COMPANY, "default_expense_account")
 	issue = _submit({"doctype": "Stock Entry", "company": COMPANY, "stock_entry_type": "Material Issue",
 		"posting_date": nowdate(), "set_posting_time": 1,
@@ -291,7 +293,6 @@ def _partial_cancellation(env, make_cancellation):
 			for n, q in ((0, 1), (1, 2))]})
 	cx = frappe.get_doc("Stock Entry", make_cancellation("Stock Entry", issue.name))
 	cx.items = [cx.items[1]]
-	cx.items[0].idx = 1
 	cx.save(ignore_permissions=True)
 	cx.submit()
 	legs = _legs(cx.name)

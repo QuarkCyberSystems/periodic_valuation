@@ -205,7 +205,7 @@ def post_event_gl(ive, legs, *, posting_date, remarks, controller=None, voucher=
 
 
 # ----------------------------------------------------------------- mirrors
-def mirror_legs(original_event, share=1.0, against="", reversing_doc=None, row=None):
+def mirror_legs(original_event, share=1.0, against="", reversing_doc=None, row=None, before=0.0, upto=None):
 	"""The legs that reverse what `original_event` posted, scaled by
 	`share`: its live GL netted by account and attribution (a repaired
 	event's unattributed row and its reclass reversal cancel out), sides
@@ -213,7 +213,12 @@ def mirror_legs(original_event, share=1.0, against="", reversing_doc=None, row=N
 	posted on a row is posted on `row` - the reversing row the kernel is
 	posting - or, without one, on the reversing document's row that undoes
 	the original's (`undoing_row`). `reversing_doc` is the document or its
-	(doctype, name)."""
+	(doctype, name).
+
+	`before`: the share earlier reversals already took back; `upto`: the
+	share taken back with this one (`before + share` when not given). A leg
+	is the rounded amount up to `upto` less the rounded amount up to
+	`before`, so an event taken back in parts is taken back to the cent."""
 	resolver = Resolver()
 	if isinstance(reversing_doc, (tuple, list)):
 		reversing_doc = resolver.doc(reversing_doc[0], reversing_doc[1])
@@ -227,8 +232,9 @@ def mirror_legs(original_event, share=1.0, against="", reversing_doc=None, row=N
 		held[1] += flt(g.credit) - flt(g.debit)
 	original = resolver.ive(original_event)
 	legs = []
+	upto = before + share if upto is None else upto
 	for (account, *_key), (attribution, amount) in net.items():
-		amount = r2(amount * share)
+		amount = r2(amount * upto) - r2(amount * before)
 		if not amount:
 			continue
 		attribution = frappe._dict(attribution)

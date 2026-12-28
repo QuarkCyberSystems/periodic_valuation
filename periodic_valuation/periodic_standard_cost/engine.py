@@ -1349,7 +1349,8 @@ class StdEngine:
 
 
 	# ------------------------------------------------- exact reversal (Phase 4)
-	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None, correct_settled=True):
+	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None, correct_settled=True,
+			share=1.0, before=0.0, upto=None):
 		"""EXACT_REVERSAL_WITH_REFERENCE (client appendix, reversal matrix).
 
 		Measured entirely from the ORIGINAL event (original SC, original
@@ -1359,12 +1360,28 @@ class StdEngine:
 		  it is corrected (correct_settled_consumption) - here, or by a caller
 		  that reverses several events of one document together
 		  (`correct_settled` off)
+
+		`share` of the event is reversed, `before` of it having been reversed
+		by earlier Cancellations (a Cancellation that takes back part of a
+		row, D-123 amendment): each total is the rounded figure up to `upto`
+		(`before + share`, given from the quantities by the caller) less the
+		rounded figure up to `before`, so the parts add up to the event. The
+		whole event is share 1, before 0.
 		"""
 		orig = frappe.get_doc("Inventory Valuation Event", original_name)
-		if frappe.db.exists("Inventory Valuation Event",
+		if not before and frappe.db.exists("Inventory Valuation Event",
 				{"reversal_of": original_name, "is_cancelled": 0}):
 			frappe.throw(_("{0} is already reversed.").format(original_name),
 				title=_("Double Reversal Blocked"))
+		upto = before + share if upto is None else upto
+		if flt(upto, 9) > 1:
+			frappe.throw(_("{0} has {1} of its quantity left to reverse, less than this Cancellation takes back.").format(
+				original_name, flt(abs(flt(orig.qty_adj)) * (1 - before), 6)), title=_("More Than the Original"))
+
+		def part(amount):
+			if share == 1 and not before:
+				return flt(amount)
+			return flt(flt(amount) * upto, 2) - flt(flt(amount) * before, 2)
 
 		locked = self.is_period_locked(orig.period_year, orig.period_month)
 		from periodic_valuation.shared.periods import current_period_day
@@ -1374,8 +1391,8 @@ class StdEngine:
 		mirror = self.post(
 			trans=orig.std_trans, posting_date=pst, source=source, entry_date=entry_date,
 			ref=orig.name, sc=orig.standard_cost, ac=orig.actual_cost,
-			qty_adj_override=-flt(orig.qty_adj),
-			t_sc_override=-flt(orig.total_sc), t_ac_override=-flt(orig.total_ac),
+			qty_adj_override=-flt(flt(orig.qty_adj) * share, 6),
+			t_sc_override=-part(orig.total_sc), t_ac_override=-part(orig.total_ac),
 			cost_version=orig.cost_version, post_gl=False, reversal_of=orig.name,
 		)
 		# GL: mirror the original's legs with sides swapped, on the reversal
@@ -1383,7 +1400,8 @@ class StdEngine:
 		from periodic_valuation.shared.event_gl import mirror_legs, post_event_gl
 
 		gl_map = post_event_gl(
-			mirror, mirror_legs(original_name, 1.0, "", source, source[2] if len(source) > 2 else None),
+			mirror, mirror_legs(original_name, share, "", source, source[2] if len(source) > 2 else None, before=before,
+				upto=upto),
 			posting_date=pst,
 			voucher=(source[0], source[1]), company=self.company,
 			remarks=_("Exact reversal of {0}").format(original_name),
@@ -1398,7 +1416,8 @@ class StdEngine:
 			mirror.value_delta = r2(stock_net)
 
 		if locked and correct_settled:
-			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date)
+			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date, share=share, before=before,
+				upto=upto)
 		return mirror
 
 	def cost_changes_since(self, event):
@@ -1418,7 +1437,8 @@ class StdEngine:
 				changes[month] = changes.get(month, 0.0) + change[1] - change[2]
 		return changes
 
-	def correct_settled_consumption(self, originals, source, posting_date, entry_date=None):
+	def correct_settled_consumption(self, originals, source, posting_date, entry_date=None, share=1.0, before=0.0,
+			upto=None):
 		"""A document of a settled month is reversed in a later one: the
 		consumption share of the variance its settlement booked (COGS
 		Adjustment) was worked out with the document in it.
@@ -1437,7 +1457,13 @@ class StdEngine:
 		MTD: every settled month from the document's on. YTD: the last
 		settlement of its fiscal year, once that year is over; within the year
 		nothing, as each month's settlement gives the whole pool back and the
-		next works it out again."""
+		next works it out again.
+
+		A Cancellation that takes back `share` of the document's rows, after
+		earlier ones took `before` (D-123 amendment), corrects the difference
+		between the share worked out without `before + share` of them and the
+		share worked out without `before`: the parts add up to the whole when
+		nothing was settled between them. The whole document is share 1."""
 		# the row the correction is measured from: the document's movement, or
 		# for a document with value and no quantity (an invoice price
 		# difference, a landed cost) its value row
@@ -1454,21 +1480,38 @@ class StdEngine:
 		if not settled:
 			return None
 		changes = self.cost_changes_since(primary)
+		if share == 1 and not before:
+			consumed = self._consumed_without(originals, primary, settled, changes, 1)
+		else:
+			consumed = r2(self._consumed_without(originals, primary, settled, changes,
+				before + share if upto is None else upto))
+			if before:
+				consumed -= r2(self._consumed_without(originals, primary, settled, changes, before))
+		consumed = r2(consumed)
+		if not consumed:
+			return None
+		return self.post(trans="LC", posting_date=posting_date, source=source, entry_date=entry_date,
+			ref=settled[0].name, t_sc_override=0, t_ac_override=-consumed, offset_account=self.accounts().cogs_adj,
+			extra={"reason_code": "settlement"})
+
+	def _consumed_without(self, originals, primary, settled, changes, f):
+		"""What the settlements' consumption shares change by without `f`
+		(a share) of `originals`, unrounded."""
 		consumed, carried_qty, carried_var = 0.0, 0.0, 0.0
 		for sett in settled:
 			month = (sett.period_year, sett.period_month)
 			covers = (lambda m: m[0] == month[0] and m <= month) if self.view == "YTD" else (lambda m: m == month)
 			rows = [e for e in originals if covers((int(e.period_year), int(e.period_month)))]
-			d_in = -sum(flt(e.qty_adj) for e in rows if e.in_flag)
-			d_out = sum(flt(e.qty_adj) for e in rows if e.out_flag)
-			d_var = carried_var - sum(flt(e.total_ac) - flt(e.total_sc) for e in rows
+			d_in = -f * sum(flt(e.qty_adj) for e in rows if e.in_flag)
+			d_out = f * sum(flt(e.qty_adj) for e in rows if e.out_flag)
+			d_var = carried_var - f * sum(flt(e.total_ac) - flt(e.total_sc) for e in rows
 				if e.ppv_without_sett or e.rev_flag)
 			# a cost change's revaluation of the units feeds the pool when they
 			# came in (REV In) or, for an MTD item, stood in the month's opening
 			# (Rev Beg); not when they were issued (REV out)
 			own = month == (int(primary.period_year), int(primary.period_month))
 			if primary.in_flag or (self.view == "MTD" and not own):
-				d_var += flt(primary.qty_adj) * sum(change for when, change in changes.items() if covers(when))
+				d_var += f * flt(primary.qty_adj) * sum(change for when, change in changes.items() if covers(when))
 			variance = flt(sett.variance) + d_var
 			basis = flt(sett.beg_qty) + flt(sett.in_qty) + carried_qty + d_in
 			out = flt(sett.out_qty) + d_out
@@ -1488,9 +1531,4 @@ class StdEngine:
 			consumed += share - flt(sett.out_var)
 			carried_var = variance - share - flt(sett.es_var)
 			carried_qty += d_in - d_out
-		consumed = r2(consumed)
-		if not consumed:
-			return None
-		return self.post(trans="LC", posting_date=posting_date, source=source, entry_date=entry_date,
-			ref=settled[0].name, t_sc_override=0, t_ac_override=-consumed, offset_account=self.accounts().cogs_adj,
-			extra={"reason_code": "settlement"})
+		return consumed

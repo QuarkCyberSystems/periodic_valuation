@@ -536,9 +536,12 @@ def _strangers(env):
 			doc.append("items", {**{field: row[field] for field in ("qty", "s_warehouse", "t_warehouse", "expense_account", "uom", "stock_uom",
 				"conversion_factor", "transfer_qty", "cost_center")}, "item_code": stranger})
 
+		# refused at save since fix/cancellation-quantities: a Stock Entry
+		# Cancellation's row is its original's row in its own place (it was
+		# refused at submit by the kernel, "no valuation events found")
 		for how, edit in (("in place of it", swapped), ("beside it", added)):
 			said = _refusal(lambda edit=edit: _cancel(issue, edit))
-			check(f"{what}, {how}, is refused", "valuation events found" in said, said or "accepted")
+			check(f"{what}, {how}, is refused", "is not row" in said, said or "accepted")
 		check(f"{what}: the issue can still be cancelled as it is", _refusal(lambda: _cancel(issue)) == "")
 
 

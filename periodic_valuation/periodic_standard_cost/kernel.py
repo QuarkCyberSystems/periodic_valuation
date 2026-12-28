@@ -351,12 +351,21 @@ def _post_cancellation_std(controller, engine, sle, period):
 	if not original:
 		frappe.throw(_("Cancellation document must reference the original via Cancellation Against."))
 	detail = sle.get("voucher_detail_no")
+	# the original's row this row takes back, paired as the quantity check
+	# pairs it (cancellation.original_rows): by its link, else the row at its
+	# own place
+	from periodic_valuation.periodic_moving_average.cancellation import note_taken, original_row_of, taken_of
+
+	orig_detail = original_row_of(controller, detail)
 	row = next((x for x in controller.get("items") or [] if x.name == detail), None)
-	orig_detail = row and (
-		row.get("purchase_receipt_item") or row.get("dn_detail") or row.get("delivery_note_item")
-	)
+	if not orig_detail:
+		orig_detail = row and (
+			row.get("purchase_receipt_item") or row.get("dn_detail") or row.get("delivery_note_item")
+		)
 	positional = controller.doctype == "Stock Entry" and not orig_detail
-	if positional or (orig_detail and not frappe.db.exists(controller.doctype + " Item", {"name": orig_detail, "parent": original})):
+	if positional or (orig_detail and not frappe.db.exists(
+			"Stock Entry Detail" if controller.doctype == "Stock Entry" else controller.doctype + " Item",
+			{"name": orig_detail, "parent": original})):
 		# a Stock Entry's Cancellation rows carry no link to the original's rows
 		# (a two-row entry reversed both rows on its first row and refused the
 		# second, "already reversed" - TSK-2026-01165 testing); like an
@@ -391,6 +400,30 @@ def _post_cancellation_std(controller, engine, sle, period):
 	primaries = [r for r in orig_rows if bucket_of(r.std_trans)]
 	others = [r for r in orig_rows if not bucket_of(r.std_trans)]
 
+	# The part of the row this Cancellation takes back (D-123 amendment: an
+	# entry of no order can still be cancelled in part; W11 F4: a row edited
+	# to 3 of an issue of 4 used to post the whole 4). `share` of every event
+	# of the row is reversed, after `before` of it went in earlier
+	# Cancellations; a whole row is share 1, before 0, and posts as always.
+	whole = max((abs(flt(r.qty_adj)) for r in primaries), default=0.0)
+	want = abs(flt(sle.get("actual_qty")))
+	primary = max(primaries, key=lambda r: abs(flt(r.qty_adj))) if whole else None
+	taken = taken_of(controller, primary.name) if primary else None
+	# shares from quantities: this part's `upto` is the next part's `before`
+	# to the last digit
+	before = taken.mirrored_qty / whole if taken else 0.0
+	share, upto = 1.0, 1.0
+	# anything taken back before - an exact part, or an SR - Future part of an
+	# issue of an earlier period - makes this a part (W11 review S-2)
+	if whole and want and (taken.share or flt(want - whole, 6) != 0):
+		share = want / whole
+		upto = flt(taken.mirrored_qty + want, 6) / whole if before else share
+		if flt(want - whole * (1 - taken.share), 6) > 0:
+			# the document's own check (cancellation.validate_cancellation_quantities)
+			# refuses this at save; the kernel never takes back more than is left
+			frappe.throw(_("{0} has {1} of {2} left to take back; this Cancellation row takes back {3}.").format(
+				original, flt(whole * (1 - taken.share), 6), engine.item_code, want), title=_("More Than the Original"))
+
 	from periodic_valuation.periodic_moving_average.kernel import (
 		ScopeState,
 		recompute_closing,
@@ -417,14 +450,16 @@ def _post_cancellation_std(controller, engine, sle, period):
 			and primaries[0].reason_code != "transfer" and earlier_period(engine, primaries[0], cd):
 		orig = primaries[0]
 		# linked to the issue by reference, not as an exact reversal (it is
-		# priced at today's standard); a second Cancellation of the document is
-		# refused by make_cancellation
-		post_previous_period_return(controller, engine, sle, period, orig, abs(flt(orig.qty_adj)), cd, source)
+		# priced at today's standard); a further Cancellation of the document
+		# takes back at most what is left (validate_cancellation_quantities)
+		post_previous_period_return(controller, engine, sle, period, orig,
+			abs(flt(orig.qty_adj)) if share == 1 else want, cd, source)
+		note_taken(controller, orig.name, want if share != 1 else whole, whole, mirrored=False)
 		return
 
 	# a cancellation that takes quantity out - a receipt's, a sales return's -
 	# is held to the same negative-stock block as an issue (DR-10)
-	out_qty = sum(flt(r.qty_adj) for r in orig_rows)
+	out_qty = sum(flt(r.qty_adj) for r in orig_rows) * share
 	if out_qty > 0:
 		if primaries and primaries[0].std_trans == "TR":
 			# a company-scope transfer does not change the scope's quantity:
@@ -439,19 +474,23 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# companions) are reversed where they were posted - their own date while
 	# that period is open (reverse_event's rule) - so the later month gives
 	# back exactly what it received (STD-017)
-	mirror = None
+	mirror, primary_mirrors = None, []
 	for r in primaries:
-		mirror = engine.reverse_event(r.name, source=source, posting_date=cd, correct_settled=False)
+		mirror = engine.reverse_event(r.name, source=source, posting_date=cd, correct_settled=False,
+			share=share, before=before, upto=upto)
+		primary_mirrors.append(mirror)
 	# ...but a cancellation dated in a later month than the companion's takes
 	# the units out in its own month: the companion's month still holds them
 	# at the standard the companion brought them to
-	before = lambda r: (int(r.period_year), int(r.period_month)) < (cd.year, cd.month)
-	other_mirrors = [engine.reverse_event(r.name, source=source, posting_date=cd if before(r) else None,
-		correct_settled=False) for r in others]
-	engine.correct_settled_consumption(orig_rows, source, cd)
+	earlier = lambda r: (int(r.period_year), int(r.period_month)) < (cd.year, cd.month)
+	other_mirrors = [engine.reverse_event(r.name, source=source, posting_date=cd if earlier(r) else None,
+		correct_settled=False, share=share, before=before, upto=upto) for r in others]
+	engine.correct_settled_consumption(orig_rows, source, cd, share=share, before=before, upto=upto)
 	mirror = mirror or (other_mirrors[0] if other_mirrors else None)
+	for r in primaries:
+		note_taken(controller, r.name, want if share != 1 else abs(flt(r.qty_adj)), abs(flt(r.qty_adj)))
 
-	qty = -sum(flt(r.qty_adj) for r in orig_rows)
+	qty = -sum(flt(r.qty_adj) for r in orig_rows) if share == 1 else sum(flt(m.qty_adj) for m in primary_mirrors)
 	mirror_period = get_period(engine.company, mirror.posting_date) or period
 	same = lambda m: (getdate(m.posting_date).year, getdate(m.posting_date).month) == \
 		(mirror_period.period_year, mirror_period.period_month)
@@ -461,8 +500,8 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# (other_mirrors are the reversing events - already negated - so they are
 	# added: subtracting them left a cancelled backdated receipt's bridge in
 	# the balance, qty 0 with value, found in TSK-2026-01165 testing)
-	value = -sum(flt(r.total_sc) for r in primaries) + sum(
-		flt(m.total_sc) for m in other_mirrors if same(m)) if primaries else -sum(flt(r.total_sc) for r in orig_rows)
+	value = (-sum(flt(r.total_sc) for r in primaries) if share == 1 else sum(flt(m.total_sc) for m in primary_mirrors)) \
+		+ sum(flt(m.total_sc) for m in other_mirrors if same(m)) if primaries else -sum(flt(r.total_sc) for r in orig_rows)
 
 	scope = ScopeState(engine.company, engine.item_code, sle.get("warehouse"))
 	ipb = scope.load(mirror_period)
@@ -493,13 +532,15 @@ def _post_cancellation_std(controller, engine, sle, period):
 			book_revaluation(engine, getdate(m.posting_date), flt(m.total_sc), source, stock_uom=sle.get("stock_uom"))
 
 	if primaries and primaries[0].std_trans in PREVIOUS_RETURN_FAMILY:
-		uncount_reversed_later(engine, primaries[0], primaries[0].qty_adj)
-	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company))
+		uncount_reversed_later(engine, primaries[0], primaries[0].qty_adj if share == 1 else -qty)
+	bridge_cancelled_before_switch(engine, orig_rows, source, current_period_day(engine.company), share=share,
+		before=before, upto=upto)
 	if qty and primaries and primaries[0].std_trans != "TR":
-		_revalue_returned_quantity(engine, sle, source, primaries[0], qty, cd, mirror_period)
+		_revalue_returned_quantity(engine, sle, source, primaries[0], qty, cd, mirror_period,
+			prior=(-1 if flt(primaries[0].qty_adj) > 0 else 1) * taken.mirrored_qty if taken else 0.0)
 
 
-def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period):
+def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period, prior=0.0):
 	"""Client ticket STD-017 (12/10/2026; DR-66): after the exact reversal at
 	the original standard cost, the books stand where they would had the
 	document never been posted.
@@ -518,7 +559,16 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	reversal, the reversed bridges and companions, a release switch's
 	give-back - so nothing is given back twice whichever of them it has. It
 	used to add up the standards' differences case by case, and each kind of
-	bridge it did not name came back twice or not at all."""
+	bridge it did not name came back twice or not at all.
+
+	`prior`: what earlier Cancellations of the same row took back (signed as
+	`qty`). Each figure of this part is then the whole's own expression on
+	the figures so far - the cost changes at (prior + qty) units; quantity so
+	far x standard less the stock effect so far, rounded once - less the same
+	figure before this part, so the parts come to the cent of one whole
+	Cancellation, at a half-cent tie too (W11 conformance R275: 7 x 10.335 =
+	72.345 taken back 1 + 2 + 4 left a cent on the Reserve when each part
+	rounded quantity x standard before taking its stock effect off)."""
 	from periodic_valuation.shared.periods import get_period
 
 	company, today = engine.company, current_period_day(engine.company)
@@ -528,6 +578,26 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	# transfer variance (DR-77): it comes back from there
 	moved_to = transfer_target(orig) if issue_family and orig.reason_code == "transfer" else None
 	charged = _charged_to_consumption(engine, orig) if issue_family else {}
+
+	def priced(rate):
+		if not prior:
+			return qty * rate
+		return r2((prior + qty) * rate) - r2(prior * rate)
+
+	# the rows of the earlier parts: what they posted to the stock value, and
+	# how much of it was this step's own give-back
+	earlier = {(m.source_docname, m.source_detail_name) for m in frappe.get_all("Inventory Valuation Event",
+		filters={"reversal_of": orig.name, "is_cancelled": 0, "source_docname": ("!=", source[1])},
+		fields=["source_docname", "source_detail_name"])} if prior else set()
+	posted = frappe.get_all("Inventory Valuation Event", filters={**engine._scope_filters(), "is_cancelled": 0,
+		"source_docname": ("in", sorted({d for d, _r in earlier}))}, fields=["source_docname", "source_detail_name",
+		"total_sc", "std_trans", "reversal_of", "period_year", "period_month"]) if earlier else []
+
+	def before(month, label):
+		mine = [r for r in posted if (r.source_docname, r.source_detail_name) in earlier
+			and (int(r.period_year), int(r.period_month)) <= month]
+		return (flt(sum(flt(r.total_sc) for r in mine), 2),
+			flt(sum(flt(r.total_sc) for r in mine if r.std_trans == label and not r.reversal_of), 2))
 
 	def post(trans, day, amount, to_target=None):
 		amount = r2(amount)
@@ -551,12 +621,19 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	done = (0, 0)
 	for period, day, label in stages:
 		month = (int(period.period_year), int(period.period_month))
-		post("REV out Reverse", day, qty * sum(v for m, v in charged.items() if done < m <= month), to_target=moved_to)
+		post("REV out Reverse", day, priced(sum(v for m, v in charged.items() if done < m <= month)), to_target=moved_to)
 		# a month's standard is the one in force at its end; the current month's,
 		# the one in force today (a release switch changed it inside the month)
 		at = today if month == (today.year, today.month) else frappe.utils.get_last_day(f"{month[0]}-{month[1]:02d}-01")
 		standard = flt(get_active_standard_cost(company, engine.item_code, engine.physical_warehouse, at).standard_cost)
-		post(label, day, qty * standard - _stock_effect(engine, source, month))
+		if not prior:
+			post(label, day, qty * standard - _stock_effect(engine, source, month))
+		else:
+			effect, given = before(month, label)
+			# the stock effect so far is a sum of cents: rounded to them, the
+			# last part meets the whole's own figures to the last digit
+			so_far = flt(effect - given + _stock_effect(engine, source, month), 2)
+			post(label, day, r2((prior + qty) * standard - so_far) - given)
 		done = month
 
 
@@ -788,7 +865,7 @@ def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, 
 		book_revaluation(engine, on, companion_value, source, stock_uom=sle.get("stock_uom"))
 
 
-def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
+def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today, before=0.0):
 	"""DR-50 (amended 05/10/2026), late entries: a movement dated before a
 	cost switch that happened at release keeps the cost in force on its date,
 	but the release revalued the stock on hand without it. Bridge the
@@ -805,7 +882,10 @@ def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
 	if not current.switch_on_release:
 		return
-	amount = r2(qty * (flt(current.standard_cost) - flt(sc_posted)))
+	# `before`: the quantity of the same issue taken back before, in parts
+	# (an SR - Future part): the bridge so far, less the bridge before it
+	change = flt(current.standard_cost) - flt(sc_posted)
+	amount = r2((before + qty) * change) - r2(before * change) if before else r2(qty * change)
 	if not amount:
 		return
 	engine.post(trans="Rev Rel", posting_date=today, source=source, ref=source[1],
@@ -813,14 +893,15 @@ def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
 	book_revaluation(engine, today, amount, source)
 
 
-def bridge_cancelled_before_switch(engine, originals, source, today):
+def bridge_cancelled_before_switch(engine, originals, source, today, share=1.0, before=0.0, upto=None):
 	"""Cancellation counterpart of _bridge_release_switch: the reversal goes
 	out at the original cost, but when the original movement was on the books
 	at a release switch since then, that release revalued it - give the
 	revaluation back with the movement (qty x (current - original cost), less
 	what its backdate companion had already bridged) as a row of that release,
 	so its settlement shares the rest. A late entry carried its own bridge,
-	which is reversed instead."""
+	which is reversed instead. A Cancellation that takes back `share` of the
+	rows after earlier ones took `before` gives back that part."""
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
 	if not current.switch_on_release or any(r.std_trans == "Rev Rel" for r in originals):
 		return
@@ -829,7 +910,9 @@ def bridge_cancelled_before_switch(engine, originals, source, today):
 	if not moved:
 		return
 	bridged = sum(flt(r.total_sc) for r in originals if r.std_trans.endswith(" - Rev"))
-	amount = r2(bridged - sum(flt(r.qty_adj) * (flt(current.standard_cost) - flt(r.standard_cost)) for r in moved))
+	whole = bridged - sum(flt(r.qty_adj) * (flt(current.standard_cost) - flt(r.standard_cost)) for r in moved)
+	upto = before + share if upto is None else upto
+	amount = r2(whole) if share == 1 and not before else r2(whole * upto) - r2(whole * before)
 	if not amount:
 		return
 	engine.post(trans="Rev Rel", posting_date=today, source=source, ref=source[1],

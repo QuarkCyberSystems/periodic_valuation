@@ -12,6 +12,18 @@ import frappe
 from frappe.utils import add_months, nowdate
 
 from periodic_valuation.platform import InventoryPeriodAuthority, ValuationLedgerAdapter, get_registration
+
+
+def _freight_account(company):
+	"""`_PLAT Freight`, a plain expense account of this suite's own, under
+	the company's Expense root."""
+	name = frappe.db.get_value("Account", {"account_name": "_PLAT Freight", "company": company})
+	if name:
+		return name
+	parent = frappe.db.get_value("Account", {"company": company, "root_type": "Expense", "is_group": 1,
+		"parent_account": ("in", ("", None))}, "name")
+	return frappe.get_doc({"doctype": "Account", "account_name": "_PLAT Freight", "company": company,
+		"parent_account": parent, "account_type": ""}).insert(ignore_permissions=True).name
 from periodic_valuation.tests.smoke_kernel import ITEM as MAP_ITEM, ensure_masters, get_company
 
 
@@ -51,8 +63,10 @@ class Fixtures:
 				"posting_date": nowdate(), "set_posting_time": 1, "update_stock": 1, "items": rows})
 		elif doctype == "Landed Cost Voucher":
 			pr = self._doc("Purchase Receipt", item, submit=True)
-			expense = frappe.db.get_value("Account", {"company": self.company, "root_type": "Expense", "is_group": 0,
-				"account_type": ("in", ("", None))}, "name")
+			# the suite's own primary expense account: whichever untyped one a
+			# site holds first may be another app's governed one (cost
+			# allocation's consumption accounts refuse a Landed Cost Voucher)
+			expense = _freight_account(self.company)
 			doc = frappe.get_doc({"doctype": doctype, "company": self.company, "posting_date": nowdate(),
 				"distribute_charges_based_on": "Amount",
 				"purchase_receipts": [{"receipt_document_type": "Purchase Receipt", "receipt_document": pr.name,

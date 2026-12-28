@@ -826,19 +826,14 @@ def run(commit=False):
 		f"in={c.receipt_qty}/{c.receipt_value} out={c.issue_qty} close={c.closing_qty} "
 		f"counter={c.total_received_since_zero}")
 
-	# (b) PARTIAL cancellation: the counter nets with the bucket, so a later
-	# landed cost splits against surviving receipts, not cancelled ones
+	# (b) PART of a receipt taken back: the counter nets with the bucket, so a
+	# later landed cost splits against surviving receipts, not returned ones.
+	# A receipt's Cancellation takes it back whole; a part is its return
+	# (fix/cancellation-quantities, W11 review S-3), which nets the same way
 	it = make_item("_SMK-CXPART")
 	pr = make_pr(it, wh, 1000, 10)
 	make_dn(it, wh, 200)
-	cn = make_cancellation("Purchase Receipt", pr.name)
-	cx = frappe.get_doc("Purchase Receipt", cn)
-	# a receipt cancellation is the native return (STD-014): quantities negative
-	cx.items[0].qty = -500
-	cx.items[0].received_qty = -500
-	cx.items[0].stock_qty = -500
-	cx.save(ignore_permissions=True)
-	cx.submit()
+	make_purchase_return(pr, -500)
 	c = ipb(it)
 	lcv = frappe.get_doc({"doctype": "Landed Cost Voucher", "company": COMPANY,
 		"posting_date": nowdate(),
@@ -857,7 +852,7 @@ def run(commit=False):
 	# DR-32: the LCV covers the RECEIPT's 1000 units; 300 remain on hand ->
 	# coverage 0.3 -> 30/70. (The since-zero counter still nets with the
 	# cancellation - asserted here - but no longer drives value splits.)
-	check("partial cancel: in 500 / counter 500; LCV 300 on hand < 1000 -> pool ratio 300/500 splits 60/40",
+	check("partial return: in 500 / counter 500; LCV 300 on hand < 1000 -> pool ratio 300/500 splits 60/40",
 		flt(c.receipt_qty) == 500 and flt(c.total_received_since_zero) == 500
 		and flt(c.closing_qty) == 300
 		and flt(lc_ive.value_delta, 2) == 60 and flt(lc_ive.expense_portion, 2) == 40,
