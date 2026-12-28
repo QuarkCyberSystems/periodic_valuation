@@ -559,8 +559,10 @@ def _costs_in_parts(label, company, wh, items, when=None, actual=None):
 			"posting_date": str(when or nowdate()), "set_posting_time": 1,
 			"items": [{"item_code": first, "qty": 7, "t_warehouse": wh, "basic_rate": 11.11},
 				{"item_code": second, "qty": 3, "t_warehouse": wh, "basic_rate": 9.99}],
-			"additional_costs": [{"expense_account": freight, "description": "freight", "amount": 80},
-				{"expense_account": fee, "description": "fee", "amount": 20}]})
+			# 66.67 and 10.00: each part rounded on its own would give back
+			# 66.66 and 9.99 over the four parts
+			"additional_costs": [{"expense_account": freight, "description": "freight", "amount": 66.67},
+				{"expense_account": fee, "description": "fee", "amount": 10}]})
 		rec.insert(ignore_permissions=True)
 		rec.submit()
 		return (first, second), rec, (freight, fee)
@@ -591,7 +593,7 @@ def _costs_in_parts(label, company, wh, items, when=None, actual=None):
 	check(f"{label}: the parts end where one whole Cancellation ends, on every account, stock ledger, balance and Bin",
 		got == want, (got, want))
 	given = [-flt(frappe.db.get_value("Stock Entry", n, "total_additional_costs")) for n in names]
-	check(f"{label}: the parts give back the 100 of costs to the cent ({given})", flt(sum(given), 2) == 100, given)
+	check(f"{label}: the parts give back the 76.67 of costs to the cent ({given})", flt(sum(given), 2) == 76.67, given)
 	check(f"{label}: nothing is left on the freight and fee accounts",
 		all(not _gl(rec.name, *names).get(a) for a in accounts), _gl(rec.name, *names))
 	stock = _accounts_of_stock(company)
