@@ -752,15 +752,17 @@ def _map_costs_stay_repack(env):
 
 def _map_costs_stay_manufacture(env):
 	"""A Manufacture entry of no Work Order (core accepts it) carries the
-	Repack's shape: 2 of 6 raw and 1 of 3 product taken back leave what an
-	entry of 4 into 2 with 33.33 of freight leaves."""
+	Repack's shape: the raw item received at 30 since, 2 of 6 raw and 1 of 3
+	product taken back leave what an entry of 4 into 2 with 33.33 of freight
+	leaves."""
 	def history(raw_qty, fin_qty, freight, plan=None):
 		raw, fin = env.item("_CQ-MAP-RAW"), env.item("_CQ-MAP-FIN")
 		_map_pr(env, raw, 20, 10)
 		doc = _repack(env.company, env.wh, raw, fin, raw_qty, fin_qty, freight, purpose="Manufacture")
+		_map_pr(env, raw, 20, 30)
 		return [doc.name] + ([_part(doc, plan).name] if plan else []), [raw, fin]
 
-	_against_control("MAP Manufacture of no order with freight, 2 of 6 and 1 of 3 taken back",
+	_against_control("MAP Manufacture of no order with freight, the raw average moved, 2 of 6 and 1 of 3 taken back",
 		lambda: history(4, 2, 33.33), lambda: history(6, 3, 50, {1: 2, 2: 1}))
 
 
