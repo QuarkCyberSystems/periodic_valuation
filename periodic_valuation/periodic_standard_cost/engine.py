@@ -1350,7 +1350,7 @@ class StdEngine:
 
 	# ------------------------------------------------- exact reversal (Phase 4)
 	def reverse_event(self, original_name, *, source, posting_date=None, entry_date=None, correct_settled=True,
-			share=1.0, before=0.0, upto=None, actual=None):
+			share=1.0, before=0.0, upto=None):
 		"""EXACT_REVERSAL_WITH_REFERENCE (client appendix, reversal matrix).
 
 		Measured entirely from the ORIGINAL event (original SC, original
@@ -1392,19 +1392,16 @@ class StdEngine:
 			trans=orig.std_trans, posting_date=pst, source=source, entry_date=entry_date,
 			ref=orig.name, sc=orig.standard_cost, ac=orig.actual_cost,
 			qty_adj_override=-flt(flt(orig.qty_adj) * share, 6),
-			t_sc_override=-part(orig.total_sc), t_ac_override=-part(orig.total_ac) if actual is None else -flt(actual),
+			t_sc_override=-part(orig.total_sc), t_ac_override=-part(orig.total_ac),
 			cost_version=orig.cost_version, post_gl=False, reversal_of=orig.name,
 		)
 		# GL: mirror the original's legs with sides swapped, on the reversal
 		# date - attribution included, on the reversing row being posted
 		from periodic_valuation.shared.event_gl import mirror_legs, post_event_gl
 
-		legs = mirror_legs(original_name, share, "", source, source[2] if len(source) > 2 else None, before=before,
-			upto=upto)
-		if actual is not None:
-			legs = self._restate_actual(legs, flt(actual))
 		gl_map = post_event_gl(
-			mirror, legs,
+			mirror, mirror_legs(original_name, share, "", source, source[2] if len(source) > 2 else None, before=before,
+				upto=upto),
 			posting_date=pst,
 			voucher=(source[0], source[1]), company=self.company,
 			remarks=_("Exact reversal of {0}").format(original_name),
@@ -1422,27 +1419,6 @@ class StdEngine:
 			self.correct_settled_consumption([orig], source, pst, entry_date=entry_date, share=share, before=before,
 				upto=upto)
 		return mirror
-
-	def _restate_actual(self, legs, actual):
-		"""A receipt's part valued by its own row (cancellation.row_value): its
-		offset leg carries `actual`, the cent of difference against the
-		cumulative part taken by the price variance - stock stays at its
-		standard."""
-		a = self.accounts()
-		legs = [list(leg) for leg in legs]
-		offset = [leg for leg in legs if leg[0] not in (a.stock, a.ppv)]
-		if not offset:
-			return [tuple(leg) for leg in legs]
-		main = max(offset, key=lambda leg: abs(flt(leg[1])))
-		delta = r2(actual - sum(flt(leg[1]) for leg in offset))
-		if delta:
-			main[1] = r2(flt(main[1]) + delta)
-			ppv = next((leg for leg in legs if leg[0] == a.ppv), None)
-			if ppv is None:
-				ppv = [a.ppv, 0.0, *main[2:]]
-				legs.append(ppv)
-			ppv[1] = r2(flt(ppv[1]) - delta)
-		return [tuple(leg) for leg in legs]
 
 	def cost_changes_since(self, event):
 		"""{(year, month): change a unit} of the standard-cost changes booked

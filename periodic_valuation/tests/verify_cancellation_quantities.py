@@ -16,8 +16,14 @@ F3  a row takes back at most what of its original row is still unreversed,
 S-3 every other document is taken back whole or refused at save, in words
     that say how a part is taken back (a return, a credit or debit note). A
     Stock Entry carrying Additional Costs is taken back in parts like any
-    other, the costs given back to the cent (with qcs_platform
-    fix/cancelled-costs-in-parts); one may carry several Cancellations (D-127).
+    other, by several Cancellations (D-127): each part takes its rows' events
+    at its share so far less the share before it, never what its own row
+    shows; each cost's total comes back to the cent (the platform's share of
+    it). A part that stays leaves the books where a control stands (the same
+    history entered for what stays, or the event's own share): a Repack after
+    the raw item's average moved, a Repack part of uneven rows (both
+    methods), a Manufacture of no order, a receipt into negative stock, a
+    second half after a floored first (B-1, M-3 of the review of 28/12).
     A Stock Entry's row is the
     original's row in its own place (the platform and project_accounting read
     it by idx); renumbered into another's place it is refused.
@@ -243,6 +249,10 @@ def _moving_average():
 	_case(_map_receipt, env)
 	_case(_map_invoices, env)
 	_case(_map_costs_in_parts, env)
+	_case(_map_costs_stay_repack, env)
+	_case(_map_costs_stay_manufacture, env)
+	_case(_map_costs_stay_negative, env)
+	_case(_map_costs_stay_floor, env)
 	_case(_map_un_return, env)
 	_case(_map_uat_history, env)
 	_case(_map_backdated_parts, env)
@@ -557,13 +567,13 @@ def _expense_account(company, title):
 		"parent_account": parent}).insert(ignore_permissions=True).name
 
 
-def _costs_in_parts(label, company, wh, items, when=None, actual=None):
+def _costs_in_parts(label, company, wh, items, when=None):
 	"""A Material Receipt of two items with freight and a fee, taken back 1 +
-	2 + 3 of its first row, then the rest: the parts end where one whole
-	Cancellation ends on every account, the stock ledger, the balances and
-	the Bins; the costs come back to the cent (the platform gives each part
-	its share of what is left of every cost); and each part's stock leg is
-	its stock ledger row."""
+	2 + 3 of its first row, then the rest: each part takes its row's event
+	at the share taken back so far less the share before it (never the
+	figure its own row shows), its stock leg is its stock ledger row; the
+	parts end where one whole Cancellation ends on every account, the stock
+	ledger, the balances and the Bins; each cost comes back to the cent."""
 	def build():
 		first, second = items()
 		freight, fee = _expense_account(company, "_CQ Freight"), _expense_account(company, "_CQ Fee")
@@ -591,6 +601,9 @@ def _costs_in_parts(label, company, wh, items, when=None, actual=None):
 	want = book(its, [whole.name])
 	frappe.db.rollback(save_point="cq_costs")
 	its, rec, accounts = build()
+	first = next(r for r in rec.items if r.idx == 1)
+	value = flt(frappe.db.sql("""SELECT SUM(stock_value_difference) FROM `tabStock Ledger Entry` WHERE voucher_no = %s
+		AND voucher_detail_no = %s AND is_cancelled = 0""", (rec.name, first.name))[0][0])
 	names = []
 	for q in (1, 2, 3):
 		c = _make("Stock Entry", rec.name)
@@ -611,13 +624,11 @@ def _costs_in_parts(label, company, wh, items, when=None, actual=None):
 	stock = _accounts_of_stock(company)
 	legs = [(flt(sum(v for a, v in _gl(n).items() if a in stock), 2), flt(sum(v for _q, v in _sle(n)), 2)) for n in names]
 	check(f"{label}: each part's stock leg is its stock ledger row", all(g == s_ for g, s_ in legs), legs)
-	# the cost legs core posts come from the part's own rows: the part's
-	# value on the books is what those rows show, to the cent
-	where, sign = actual or (stock, -1)
-	shown = [(flt(sum(v for a, v in _gl(n).items() if a in where), 2),
-		sign * flt(sum(flt(r.amount) for r in frappe.get_doc("Stock Entry", n).items), 2)) for n in names]
-	check(f"{label}: each part is booked at what its rows show, basic and costs ({shown})",
-		all(g == r_ for g, r_ in shown), shown)
+	# the first three parts take the first row's event 1, 2 and 3 of 7 at a
+	# time: the rounded figure so far less the one before
+	share = [flt(-(flt(value * u / 7, 2) - flt(value * b / 7, 2)), 2) for b, u in ((0, 1), (1, 3), (3, 6))]
+	check(f"{label}: 1, 2 and 3 of the first row take its event at the share so far ({share})",
+		[g for g, _s in legs[:3]] == share, (legs[:3], share))
 	frappe.db.rollback(save_point="cq_costs")
 
 
@@ -628,6 +639,195 @@ def _accounts_of_stock(company):
 def _map_costs_in_parts(env):
 	_costs_in_parts("MAP costs in parts", env.company, env.wh,
 		lambda: (env.item("_CQ-MAP-COST-A"), env.item("_CQ-MAP-COST-B")))
+
+
+# --------------------------- a part of an entry with costs, and what stays
+# A part exists to leave the rest standing: these read the books after a part
+# that stays, against a control - the same history entered for the quantity
+# that stays, or the original's own event at the part's share - for the
+# shapes where a part's row does not show the part's value: a Repack or
+# Manufacture (core prices the product from the part's raw rows), a receipt
+# into negative stock (its event is not its row) and a part after a floored
+# one (DR-44: the floor took less than the event's share).
+def _entry(company, purpose, rows, freight, posting_date=None):
+	doc = frappe.get_doc({"doctype": "Stock Entry", "company": company, "stock_entry_type": purpose,
+		"posting_date": str(posting_date or nowdate()), "set_posting_time": 1, "items": rows,
+		"additional_costs": [{"expense_account": _expense_account(company, "_CQ Freight"), "description": "freight",
+			"amount": freight}] if freight else []})
+	doc.insert(ignore_permissions=True)
+	doc.submit()
+	return doc
+
+
+def _part(original, plan):
+	"""A Cancellation of `original` of {row idx: quantity}, the other rows left out."""
+	c = _make("Stock Entry", original.name)
+	c.items = [r for r in c.items if plan.get(r.idx)]
+	for r in c.items:
+		r.qty = plan[r.idx]
+	return _save_submit(c)
+
+
+def _repack(company, wh, raw, fin, raw_qty, fin_qty, freight, purpose="Repack"):
+	return _entry(company, purpose, [{"item_code": raw, "qty": raw_qty, "s_warehouse": wh},
+		{"item_code": fin, "qty": fin_qty, "t_warehouse": wh, "is_finished_item": 1}], freight)
+
+
+def _stands(items):
+	"""Where each item stands: its latest balance row per warehouse, its Bins."""
+	out = {}
+	for it in items:
+		rows = frappe.get_all("Inventory Period Balance", filters={"item_code": it},
+			fields=["warehouse", "period_year", "period_month", "closing_qty", "closing_value"],
+			order_by="period_year, period_month")
+		latest = {r.warehouse: (flt(r.closing_qty, 6), flt(r.closing_value, 2)) for r in rows}
+		out[it] = {"balance": latest, "bins": {b.warehouse: flt(b.actual_qty, 6) for b in frappe.get_all("Bin",
+			filters={"item_code": it}, fields=["warehouse", "actual_qty"])}}
+	return out
+
+
+def _stand(item):
+	"""The item's latest balance, every scope of it together: (quantity, value)."""
+	rows = _stands([item])[item]["balance"].values()
+	return (flt(sum(q for q, _v in rows), 6), flt(sum(v for _q, v in rows), 2))
+
+
+def _apart(got, want, path=""):
+	"""Where two readings differ by more than a cent."""
+	if isinstance(want, dict) or isinstance(got, dict):
+		got, want = got or {}, want or {}
+		return [d for k in sorted(set(got) | set(want), key=str) for d in _apart(got.get(k), want.get(k), f"{path}/{k}")]
+	if isinstance(want, tuple) or isinstance(got, tuple):
+		got, want = got or (0, 0), want or (0, 0)
+		return [d for i, (g, w) in enumerate(zip(got, want)) for d in _apart(g, w, f"{path}[{i}]")]
+	return [] if abs(flt(got) - flt(want)) <= 0.011 else [(path, got, want)]
+
+
+def _against_control(label, control, parted, claim="the books after the part stand where the control stands"):
+	"""`control()` and `parted()` each enter a history and return (vouchers,
+	items): the net GL of the vouchers by account and where each item stands
+	agree to the cent."""
+	frappe.db.savepoint("cq_control")
+	names, items = control()
+	want = {"gl": _gl(*names), **_stands(items)}
+	frappe.db.rollback(save_point="cq_control")
+	names, items = parted()
+	got = {"gl": _gl(*names), **_stands(items)}
+	frappe.db.rollback(save_point="cq_control")
+	diff = _apart(got, want)
+	check(f"{label}: {claim}", not diff, diff)
+
+
+def _row_leg(voucher, item):
+	return flt(frappe.db.sql("""SELECT SUM(stock_value_difference) FROM `tabStock Ledger Entry` WHERE voucher_no = %s
+		AND item_code = %s AND is_cancelled = 0""", (voucher, item))[0][0], 2)
+
+
+def _map_costs_stay_repack(env):
+	"""A Repack of no order, 6 of raw at 10 into 3 of product with 50.00 of
+	freight (the product 110.00), the raw item received at 30 since; 2 of raw
+	and 1 of product taken back leave what a Repack of 4 into 2 with 33.33
+	leaves (the product 2 at 73.33). Then 1 of raw and 1 of product of the same
+	Repack, nothing moved: the product goes at its own 36.67, not at the 26.67
+	core prices its row at from the one raw row."""
+	def history(raw_qty, fin_qty, freight, plan=None, moved=True):
+		raw, fin = env.item("_CQ-MAP-RAW"), env.item("_CQ-MAP-FIN")
+		_map_pr(env, raw, 20, 10)
+		rep = _repack(env.company, env.wh, raw, fin, raw_qty, fin_qty, freight)
+		if moved:
+			_map_pr(env, raw, 20, 30)
+		names = [rep.name] + ([_part(rep, plan).name] if plan else [])
+		return names, [raw, fin]
+
+	_against_control("MAP Repack with freight, the raw average moved, 2 of 6 and 1 of 3 taken back",
+		lambda: history(4, 2, 33.33), lambda: history(6, 3, 50, {1: 2, 2: 1}))
+	(rep_name, part_name), (raw, fin) = history(6, 3, 50, {1: 1, 2: 1}, moved=False)
+	legs = (_row_leg(part_name, raw), _row_leg(part_name, fin))
+	check(f"MAP Repack with freight, 1 of raw and 1 of product: each at its share of its own event {legs}",
+		legs == (10.0, -36.67), legs)
+	stands = _stand(fin)
+	check(f"MAP Repack with freight, 1 of raw and 1 of product: the product stands 2 at 73.33 {stands}",
+		stands == (2.0, 73.33), stands)
+
+
+def _map_costs_stay_manufacture(env):
+	"""A Manufacture entry of no Work Order (core accepts it) carries the
+	Repack's shape: 2 of 6 raw and 1 of 3 product taken back leave what an
+	entry of 4 into 2 with 33.33 of freight leaves."""
+	def history(raw_qty, fin_qty, freight, plan=None):
+		raw, fin = env.item("_CQ-MAP-RAW"), env.item("_CQ-MAP-FIN")
+		_map_pr(env, raw, 20, 10)
+		doc = _repack(env.company, env.wh, raw, fin, raw_qty, fin_qty, freight, purpose="Manufacture")
+		return [doc.name] + ([_part(doc, plan).name] if plan else []), [raw, fin]
+
+	_against_control("MAP Manufacture of no order with freight, 2 of 6 and 1 of 3 taken back",
+		lambda: history(4, 2, 33.33), lambda: history(6, 3, 50, {1: 2, 2: 1}))
+
+
+def _map_costs_stay_negative(env):
+	"""A receipt of 4 at 100 with 40.00 of freight into stock of -10 (its event
+	is what it adds to the balance, not its row's 440.00): 1 of it taken back
+	takes a quarter of the event, the other 3 can still be taken back, and the
+	two parts end where one whole Cancellation ends."""
+	def history():
+		it = env.item("_CQ-MAP-NEG")
+		_map_pr(env, it, 5, 10)
+		_se(env.company, "Material Issue", it, 15, env.wh)
+		return it, _entry(env.company, "Material Receipt", [{"item_code": it, "qty": 4, "t_warehouse": env.wh,
+			"basic_rate": 100}], 40)
+
+	frappe.db.savepoint("cq_neg")
+	it, rec = history()
+	event = _row_leg(rec.name, it)
+	before = _stand(it)
+	part = _part(rec, {1: 1})
+	after = _stand(it)
+	leg = _row_leg(part.name, it)
+	check(f"MAP receipt into negative stock with freight: 1 of 4 takes a quarter of what it added, {event} ({leg})",
+		not _apart(leg, -event / 4), (leg, event))
+	check(f"MAP receipt into negative stock with freight: the balance moves by that quarter {before} -> {after}",
+		not _apart(after, (before[0] - 1, before[1] - event / 4)), (before, after))
+	rest = _make("Stock Entry", rec.name)
+	check("MAP receipt into negative stock with freight: the next Cancellation offers the 3 left",
+		[flt(r.qty) for r in rest.items] == [3], [flt(r.qty) for r in rest.items])
+	frappe.db.rollback(save_point="cq_neg")
+
+	def control():
+		it, rec = history()
+		return [rec.name, _save_submit(_make("Stock Entry", rec.name)).name], [it]
+
+	def parted():
+		it, rec = history()
+		return [rec.name, _part(rec, {1: 1}).name, _part(rec, {1: 3}).name], [it]
+
+	_against_control("MAP receipt into negative stock with freight, 1 then 3 of 4", control, parted,
+		"the two parts end where one whole Cancellation ends")
+
+
+def _map_costs_stay_floor(env):
+	"""A receipt of 10 at 100 with 100.00 of freight, taken back in halves:
+	the first meets the value floor (DR-44: 444.00 from stock, the rest to
+	the price difference), the second, after a receipt, takes its own share
+	of the event, 550.00 - not what the floor left of it - and posts nothing
+	to the price difference: the balance ends 8 at 5.00."""
+	it = env.item("_CQ-MAP-FLOOR")
+	_map_pr(env, it, 10, 1)
+	rec = _entry(env.company, "Material Receipt", [{"item_code": it, "qty": 10, "t_warehouse": env.wh,
+		"basic_rate": 100}], 100)
+	_se(env.company, "Material Issue", it, 12, env.wh)
+	first = _part(rec, {1: 5})
+	floored = [flt(e.get("prd_amount")) for e in frappe.get_all("Inventory Valuation Event",
+		filters={"source_docname": first.name, "is_cancelled": 0}, fields=["prd_amount"])]
+	check(f"MAP floored half: the first half met the value floor {floored}", any(floored), floored)
+	_map_pr(env, it, 10, 55.5)
+	second = _part(rec, {1: 5})
+	prd = [flt(e.get("prd_amount")) for e in frappe.get_all("Inventory Valuation Event",
+		filters={"source_docname": second.name, "is_cancelled": 0}, fields=["prd_amount"])]
+	leg = _row_leg(second.name, it)
+	check(f"MAP floored half: the second half takes its share of the event, 550.00 ({leg}), nothing to the price difference",
+		leg == -550.0 and not any(prd), (leg, prd))
+	stands = _stand(it)
+	check(f"MAP floored half: the balance ends 8 at 5.00 {stands}", stands == (8.0, 5.0), stands)
 
 
 def _map_un_return(env):
@@ -845,7 +1045,8 @@ def _standard_cost():
 	for case in (_std_stock_entry_same_month, _std_issue_later_month, _std_issue_later_month_settled,
 			_std_receipt_later_settled, _std_sr_then_whole, _std_thirds, _std_delivery, _std_receipt,
 			_std_rejected_receipt, _std_un_return, _std_whole_unchanged, _std_old_whole_history,
-			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts, _std_costs_in_parts, _std_ties):
+			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts, _std_costs_in_parts, _std_costs_stay_repack,
+			_std_ties):
 		_case(case, env)
 
 
@@ -1089,8 +1290,41 @@ def _std_costs_in_parts(env):
 		p = _std_setup()
 		return _std_item("_CQ-STD-COST-A", p, sc=11), _std_item("_CQ-STD-COST-B", p, sc=9)
 
-	srbnb = frappe.get_cached_value("Company", pack.COMPANY, "stock_received_but_not_billed")
-	_costs_in_parts("STD costs in parts", pack.COMPANY, env.wh, items, actual=({srbnb}, 1))
+	_costs_in_parts("STD costs in parts", pack.COMPANY, env.wh, items)
+
+
+def _std_costs_stay_repack(env):
+	"""Standard cost: a Repack of no order, 6 of raw (standard 10) into 3 of
+	product (standard 40) with 50.00 of freight - the product's actual cost
+	110.00 against 120.00 at standard. 2 of raw and 1 of product taken back
+	leave what a Repack of 4 into 2 with 33.33 leaves, the price variance
+	with it; 1 of raw and 1 of product take the product's actual cost at its
+	own 36.67 and a third of its variance, not the 26.67 core prices its row
+	at from the one raw row."""
+	def history(raw_qty, fin_qty, freight, plan=None):
+		p = _std_setup()
+		raw, fin = _std_item("_CQ-STD-RAW", p, sc=10), _std_item("_CQ-STD-FIN", p, sc=40)
+		pack.make_pr(raw, env.wh, 20, 10)
+		rep = _repack(pack.COMPANY, env.wh, raw, fin, raw_qty, fin_qty, freight)
+		return [rep.name] + ([_part(rep, plan).name] if plan else []), [raw, fin]
+
+	_against_control("STD Repack with freight, 2 of 6 and 1 of 3 taken back",
+		lambda: history(4, 2, 33.33), lambda: history(6, 3, 50, {1: 2, 2: 1}))
+	(rep_name, part_name), (raw, fin) = history(6, 3, 50, {1: 1, 2: 1})
+
+	def received(voucher):
+		return [e for e in _ives(voucher) if frappe.db.get_value("Inventory Valuation Event", e.name, "item_code") == fin]
+
+	orig = received(rep_name)
+	got = received(part_name)
+	want = [-flt(flt(e.total_ac) / 3, 2) for e in orig]
+	check(f"STD Repack with freight, 1 of raw and 1 of product: the product's actual cost goes at a third of its own "
+		f"({[flt(e.total_ac) for e in got]} for {want})", [flt(e.total_ac) for e in got] == want,
+		([flt(e.total_ac) for e in got], want))
+	stock = _accounts_of_stock(pack.COMPANY)
+	g = _gl(part_name)
+	check(f"STD Repack with freight, 1 of raw and 1 of product: the part balances, stock at standard ({g})",
+		not flt(sum(g.values()), 2) and flt(sum(v for a, v in g.items() if a in stock), 2) == -30.0, g)
 
 
 @contextlib.contextmanager

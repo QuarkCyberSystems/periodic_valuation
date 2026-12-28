@@ -324,11 +324,13 @@ def validate_cancellation_date(doc, method=None):
 # posting date to edit). One exception, the D-123 amendment: a Stock Entry of
 # no Work Order may be taken back in part, each row its original's row in its
 # own place, by as many Cancellations as it takes - its Additional Costs with
-# it, each part's share given back to the cent by the platform
-# (core/stock/cancelled_costs.py). Every other document is taken back whole
-# or refused. What is left
-# of a row is read from the valuation events the earlier Cancellations
-# posted, never from their rows: UAT's MAT-STE-2026-00023 (15/07/2026) reads
+# it: the platform gives each part its share of each cost
+# (core/stock/cancelled_costs.py), and the kernels value the part at its
+# share of the original's events, never at the figure the part's own row
+# shows (core prices a Repack's product from the part's raw rows). Every
+# other document is taken back whole or refused (DR-81). What is left of a
+# row is read from the valuation events the earlier Cancellations posted,
+# never from their rows: UAT's MAT-STE-2026-00023 (15/07/2026) reads
 # 300 on its row and reversed the whole 5,000 of the issue of 500 it cancels;
 # a standard cost Cancellation before fix/cancellation-quantities reversed
 # the whole issue whatever its row said.
@@ -409,7 +411,7 @@ def ledger(doctype, original, exclude=None):
 	names = [e.name for e in events]
 	keep = lambda rows: [r for r in rows if not exclude or r.source_docname != exclude]
 	mirrors = keep(frappe.get_all(IVE, filters={"reversal_of": ("in", names), "is_cancelled": 0},
-		fields=["reversal_of", "qty_basis", "value_delta", "total_ac", "source_docname"])) if names else []
+		fields=["reversal_of", "qty_basis", "value_delta", "source_docname"])) if names else []
 	returns = keep(frappe.get_all(IVE, filters={"reference_receipt_event": ("in", names), "std_trans": SR_FUTURE,
 		"is_cancelled": 0}, fields=["name", "reference_receipt_event", "qty_basis", "source_docname"])) if names else []
 	undone = keep(frappe.get_all(IVE, filters={"reversal_of": ("in", [r.name for r in returns]), "is_cancelled": 0},
@@ -426,8 +428,7 @@ def ledger(doctype, original, exclude=None):
 		ms = by.get(e.name, [])
 		q = flt(e.qty_basis)
 		if q <= 0:
-			taken[e.name] = frappe._dict(share=1.0 if ms else 0.0, mirrored=1.0 if ms else 0.0, mirrored_qty=0.0,
-				mirrored_value=0.0, mirrored_ac=0.0)
+			taken[e.name] = frappe._dict(share=1.0 if ms else 0.0, mirrored=1.0 if ms else 0.0, mirrored_qty=0.0)
 			continue
 		# the quantity, not its share: a part's amounts are rounded at
 		# (taken + this) / qty and at taken / qty, and the next part must meet
@@ -442,8 +443,7 @@ def ledger(doctype, original, exclude=None):
 			# that rounding says the value went back ahead of the quantity
 			if (by_value - mirrored) * abs(value) > 0.01 * len(ms):
 				share = max(share, by_value + back.get(e.name, 0.0) / q)
-		taken[e.name] = frappe._dict(share=min(share, 1.0), mirrored=min(mirrored, 1.0), mirrored_qty=mirrored_qty,
-			mirrored_value=flt(sum(flt(m.value_delta) for m in ms), 2), mirrored_ac=flt(sum(flt(m.total_ac) for m in ms), 2))
+		taken[e.name] = frappe._dict(share=min(share, 1.0), mirrored=min(mirrored, 1.0), mirrored_qty=mirrored_qty)
 	return frappe._dict(events=events, taken=taken,
 		reversed_by={k: [m.source_docname for m in v] for k, v in by.items()})
 
@@ -536,23 +536,18 @@ def taken_state(cancellation):
 
 
 def taken_of(cancellation, event):
-	"""frappe._dict(share, mirrored, mirrored_qty, mirrored_value, mirrored_ac)
-	of an original event, this document's parts posted so far included."""
+	"""frappe._dict(share, mirrored, mirrored_qty) of an original event, this
+	document's parts posted so far included."""
 	t = taken_state(cancellation).taken.get(event)
-	return frappe._dict(t) if t else frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0, mirrored_value=0.0,
-		mirrored_ac=0.0)
+	return frappe._dict(t) if t else frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0)
 
 
-def note_taken(cancellation, event, qty, of, mirrored=True, value=0.0, ac=0.0):
+def note_taken(cancellation, event, qty, of, mirrored=True):
 	"""This document has taken back `qty` of `event`'s `of` (an exact
-	reversal - its mirror's `value` and actual cost `ac` - or an SR - Future
-	when not `mirrored`); `of` 0: a value-only event, taken whole."""
+	reversal, or an SR - Future when not `mirrored`); `of` 0: a value-only
+	event, taken whole."""
 	state = taken_state(cancellation)
-	t = state.taken.setdefault(event, frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0, mirrored_value=0.0,
-		mirrored_ac=0.0))
-	if mirrored:
-		t.mirrored_value = flt(t.mirrored_value + flt(value), 2)
-		t.mirrored_ac = flt(t.mirrored_ac + flt(ac), 2)
+	t = state.taken.setdefault(event, frappe._dict(share=0.0, mirrored=0.0, mirrored_qty=0.0))
 	if not of:
 		t.share = t.mirrored = 1.0
 	else:
@@ -561,31 +556,6 @@ def note_taken(cancellation, event, qty, of, mirrored=True, value=0.0, ac=0.0):
 			t.mirrored_qty = flt(t.mirrored_qty + qty, 6)
 			t.mirrored = min(t.mirrored_qty / of, 1.0)
 	state.drawn.add(event)
-
-
-def row_value(cancellation, detail):
-	"""What the Cancellation's own row says the part it takes back is worth -
-	its basic amount and its share of the Additional Costs, as core prices
-	them (`amount`) - for a receiving row of a Stock Entry whose original
-	carries Additional Costs; else None. Core posts the costs' legs from that
-	row (the platform gives the part its share of each cost,
-	core/stock/cancelled_costs.py), so the kernel's part takes the same
-	figure and the row's account, stock ledger and document agree; the part
-	that leaves nothing of the row takes what is left of it instead."""
-	if cancellation.doctype != "Stock Entry" or not cancellation.get("cancellation_against"):
-		return None
-	cached = cancellation.flags.get("costs_carried")
-	if cached is None:
-		cached = cancellation.flags.costs_carried = bool(frappe.db.sql("""SELECT 1 FROM `tabLanded Cost Taxes and Charges`
-			WHERE parenttype = 'Stock Entry' AND parent = %s AND amount != 0 LIMIT 1""", cancellation.cancellation_against))
-	if not cached:
-		return None
-	row = next((r for r in cancellation.get("items") or [] if r.name == detail), None)
-	if row is None:
-		return None
-	receives = row.is_finished_item if cancellation.purpose in ("Repack", "Manufacture") else (
-		row.t_warehouse and not row.s_warehouse)
-	return flt(row.amount, 2) if receives else None
 
 
 # ------------------------------------------------------------ the checks
