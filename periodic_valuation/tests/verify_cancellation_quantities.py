@@ -24,6 +24,9 @@ S-3 every other document is taken back whole or refused at save, in words
     the raw item's average moved, a Repack part of uneven rows (both
     methods), a Manufacture of no order, a receipt into negative stock, a
     second half after a floored first (B-1, M-3 of the review of 28/12).
+    The registration requires the platform's `cancelled_costs_in_parts`
+    (S-3); verify_costs_in_parts_fuzz counts the accounts over 40 random
+    receipts a method.
     A Stock Entry's row is the
     original's row in its own place (the platform and project_accounting read
     it by idx); renumbered into another's place it is refused.
@@ -248,6 +251,7 @@ def _moving_average():
 	_case(_map_delivery, env)
 	_case(_map_receipt, env)
 	_case(_map_invoices, env)
+	_case(_requires_costs_feature, env)
 	_case(_map_costs_in_parts, env)
 	_case(_map_costs_stay_repack, env)
 	_case(_map_costs_stay_manufacture, env)
@@ -634,6 +638,19 @@ def _costs_in_parts(label, company, wh, items, when=None):
 
 def _accounts_of_stock(company):
 	return set(frappe.get_all("Account", filters={"company": company, "account_type": "Stock", "is_group": 0}, pluck="name"))
+
+
+def _requires_costs_feature(env):
+	"""A part of an entry with costs needs the platform's share of each cost:
+	the registration requires the feature by name (a platform without it is
+	refused at migrate) and it is healthy here."""
+	from qcs_platform import core_patches
+
+	from periodic_valuation.platform import REQUIRES
+
+	bad = core_patches.unhealthy_capabilities(["cancelled_costs_in_parts"])
+	check("the registration requires the platform's cancelled_costs_in_parts, healthy on this site",
+		"cancelled_costs_in_parts" in REQUIRES and not bad, (REQUIRES, bad))
 
 
 def _map_costs_in_parts(env):
