@@ -22,7 +22,8 @@ receipt's original value".
 
 This is display-only: the kernel never reads `basic_rate` (valuation flows from
 the IVE/IPB path), which is why the GL was already correct. Restoring the rate
-makes the paperwork agree with the ledger.
+makes the paperwork agree with the ledger: each row's amount is its restored
+basic amount and its share of the Additional Costs, as core states it.
 
 Runs as a `validate` doc_event, so it re-applies on every save - ERPNext
 recalculates on each validate, and doc_events run after the controller method.
@@ -51,6 +52,7 @@ def restore_original_rates(doc, method=None):
 	# no longer line up)
 	from periodic_valuation.periodic_moving_average.cancellation import original_rows
 
+	restored = False
 	for row, src in original_rows(doc, original):
 		if not src:
 			continue
@@ -59,7 +61,26 @@ def restore_original_rates(doc, method=None):
 		row.basic_rate = flt(src.basic_rate)
 		row.basic_amount = flt(flt(row.transfer_qty or row.qty) * flt(src.basic_rate),
 			row.precision("basic_amount"))
+		restored = True
+	if restored:
+		_restate_amounts(doc)
+
+
+def _restate_amounts(doc):
+	"""Each row's amount and valuation rate as core states them - the basic
+	amount and the row's share of the Additional Costs - on the restored
+	basic amounts: a receiving row shows what it posts, not its basic amount
+	alone (a Repack's product of 1 read 20.00 where 36.67 is posted). Core
+	spread the costs before the rates were restored, and the platform has
+	turned them since (they read negative), so they are spread again here,
+	as core spreads them (StockEntry.distribute_additional_costs)."""
+	receives = (lambda r: r.is_finished_item) if doc.purpose in ("Repack", "Manufacture") else (lambda r: r.t_warehouse)
+	costs = abs(flt(doc.get("total_additional_costs")))
+	basic = sum(flt(r.basic_amount) for r in doc.items if receives(r))
+	for row in doc.items:
+		share = flt(row.basic_amount) / basic * costs if basic and receives(row) else 0.0
+		row.additional_cost = share
 		if row.meta.has_field("amount"):
-			row.amount = flt(flt(row.qty) * flt(src.basic_rate), row.precision("amount"))
-		if row.meta.has_field("valuation_rate"):
-			row.valuation_rate = flt(src.basic_rate)
+			row.amount = flt(flt(row.basic_amount) + share, row.precision("amount"))
+		if row.meta.has_field("valuation_rate") and flt(row.transfer_qty or row.qty):
+			row.valuation_rate = flt(row.basic_rate) + share / flt(row.transfer_qty or row.qty)
