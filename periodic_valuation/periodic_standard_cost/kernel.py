@@ -354,7 +354,7 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# the original's row this row takes back, paired as the quantity check
 	# pairs it (cancellation.original_rows): by its link, else the row at its
 	# own place
-	from periodic_valuation.periodic_moving_average.cancellation import note_taken, original_row_of, taken_of
+	from periodic_valuation.periodic_moving_average.cancellation import note_taken, original_row_of, row_value, taken_of
 
 	orig_detail = original_row_of(controller, detail)
 	row = next((x for x in controller.get("items") or [] if x.name == detail), None)
@@ -474,10 +474,18 @@ def _post_cancellation_std(controller, engine, sle, period):
 	# companions) are reversed where they were posted - their own date while
 	# that period is open (reverse_event's rule) - so the later month gives
 	# back exactly what it received (STD-017)
+	# a receiving row of an entry carrying Additional Costs: a part's actual
+	# cost is what its own row shows (cancellation.row_value), the part that
+	# leaves nothing of the row what is left of it; stock stays at standard
+	worth = row_value(controller, detail) if whole and (taken.share or share < 1) else None
 	mirror, primary_mirrors = None, []
 	for r in primaries:
+		actual = None
+		if worth is not None and bucket_of(r.std_trans) == "receipt" and flt(r.total_ac):
+			actual = flt(flt(r.total_ac) + taken_of(controller, r.name).mirrored_ac, 2) if flt(upto, 9) >= 1 \
+				else (worth if flt(r.total_ac) > 0 else -worth)
 		mirror = engine.reverse_event(r.name, source=source, posting_date=cd, correct_settled=False,
-			share=share, before=before, upto=upto)
+			share=share, before=before, upto=upto, actual=actual)
 		primary_mirrors.append(mirror)
 	# ...but a cancellation dated in a later month than the companion's takes
 	# the units out in its own month: the companion's month still holds them
@@ -487,8 +495,9 @@ def _post_cancellation_std(controller, engine, sle, period):
 		correct_settled=False, share=share, before=before, upto=upto) for r in others]
 	engine.correct_settled_consumption(orig_rows, source, cd, share=share, before=before, upto=upto)
 	mirror = mirror or (other_mirrors[0] if other_mirrors else None)
-	for r in primaries:
-		note_taken(controller, r.name, want if share != 1 else abs(flt(r.qty_adj)), abs(flt(r.qty_adj)))
+	for r, m in zip(primaries, primary_mirrors):
+		note_taken(controller, r.name, want if share != 1 else abs(flt(r.qty_adj)), abs(flt(r.qty_adj)),
+			value=flt(m.get("value_delta")), ac=flt(m.total_ac))
 
 	qty = -sum(flt(r.qty_adj) for r in orig_rows) if share == 1 else sum(flt(m.qty_adj) for m in primary_mirrors)
 	mirror_period = get_period(engine.company, mirror.posting_date) or period

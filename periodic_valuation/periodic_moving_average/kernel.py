@@ -1376,6 +1376,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	from periodic_valuation.periodic_moving_average.cancellation import (
 		note_taken,
 		original_row_of,
+		row_value,
 		taken_of,
 		taken_state,
 	)
@@ -1483,6 +1484,17 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	# (period_close.assert_event_gl_identity)
 
 	value = part(-flt(orig.value_delta))
+	# a receiving row of an entry carrying Additional Costs: a part takes the
+	# value its own row shows (basic and its share of the costs, the figure
+	# core posts the costs' legs from), so the row's account nets to its basic
+	# part; the part that leaves nothing of the row takes what is left of the
+	# event (cancellation.row_value)
+	worth = row_value(controller, sle.get("voucher_detail_no")) if q and (before or share < 1) else None
+	moved = part(orig.value_delta)
+	if worth is not None:
+		vd = flt(orig.value_delta)
+		moved = flt(vd + orig.taken.mirrored_value, 2) if flt(upto, 9) >= 1 else (worth if vd > 0 else -worth)
+		value = -moved
 	orig_qty = -qty  # the cancelled share of the original's SIGNED quantity
 
 	# A backdated original also posted a day-1 leg in the period it carried
@@ -1572,7 +1584,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		# GROSS receipt value for negative-stock receipts, with the PRD offset
 		# in prd_value - mirror both so the breakdown reverses exactly.
 		prd_share = part(orig.prd_amount)
-		bucket_value = r6(part(orig.value_delta) + prd_share)
+		bucket_value = r6(moved + prd_share)
 		ipb.receipt_qty = r6(flt(ipb.receipt_qty) - orig_qty)
 		ipb.receipt_value = r6(flt(ipb.receipt_value) - bucket_value)
 		if prd_share:
@@ -1592,7 +1604,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	elif orig.reason_code == "issue" or orig.reason_code in RETURN_REASONS:
 		# the original filled (or, for a sales return, netted) the Out side
 		ipb.issue_qty = r6(flt(ipb.issue_qty) + orig_qty)
-		ipb.issue_value = r6(flt(ipb.issue_value) + part(orig.value_delta))
+		ipb.issue_value = r6(flt(ipb.issue_value) + moved)
 	elif qty > 0:
 		# transfers and other reasons keep the physical-direction fallback:
 		# their forward legs either touch no In/Out bucket (company-scope
@@ -1611,7 +1623,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	_freeze_check(ipb)
 	_guard_positive_value(ipb, scope.item_code, "cancellation")
 
-	event_value = r2(part(-flt(orig.value_delta), 2) - prd_floor) if before else value
+	event_value = r2(-moved - prd_floor) if worth is not None else (
+		r2(part(-flt(orig.value_delta), 2) - prd_floor) if before else value)
 	# a part's stock ledger row is the sum of its events' cent figures, each
 	# its GL's: rounding the sum of their full-precision values lost a cent
 	# where a companion came with the movement (W11 review M-1); a whole
@@ -1641,7 +1654,7 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 		)
 		companion_ives.append((c, c_ive))
 	scope.save(ipb, caused_by=ive, movement_event=sme, source=source)
-	note_taken(controller, orig.name, abs(qty), q)
+	note_taken(controller, orig.name, abs(qty), q, value=event_value)
 	for c in companions:
 		note_taken(controller, c.name, 0, 0)
 	if not backdated:
@@ -1659,6 +1672,8 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 	# mirror the original event's GL with swapped sides on the cancellation date,
 	# scaled to the share of the original this cancellation actually reverses
 	legs = mirror_legs(orig.name, share, inventory_account, controller, row, before=before, upto=upto)
+	if worth is not None:
+		legs = restate_leg(legs, inventory_account, -moved)
 	if prd_floor:
 		# cap the inventory credit at the covered value; the shortfall credits
 		# PRD (DR-44), on the same row. The offset side keeps the original's
@@ -1667,6 +1682,24 @@ def _post_cancellation(controller, scope, period, ipb, sle, source, inventory_ac
 			get_offset_account(scope.company, scope.item_code, scope.physical_warehouse, "prd"))
 	post_gl(controller, posting_date, legs, ive)
 	return qty, r6(value + companion_value), ive, sle_value
+
+
+def restate_leg(legs, account, amount):
+	"""`legs` with `account`'s leg at `amount`, the difference taken off the
+	largest leg on the other side (a part valued by its own row,
+	cancellation.row_value: a cent at most)."""
+	legs = [list(leg) for leg in legs]
+	mine = [leg for leg in legs if leg[0] == account]
+	if not mine:
+		return [tuple(leg) for leg in legs]
+	delta = r2(amount - sum(flt(leg[1]) for leg in mine))
+	if delta:
+		mine[0][1] = r2(flt(mine[0][1]) + delta)
+		other = max((leg for leg in legs if leg[0] != account and flt(leg[1]) * amount < 0), key=lambda leg: abs(flt(leg[1])),
+			default=None)
+		if other is not None:
+			other[1] = r2(flt(other[1]) - delta)
+	return [tuple(leg) for leg in legs]
 
 
 def _assert_backdated_issue_cancellation(controller, orig):

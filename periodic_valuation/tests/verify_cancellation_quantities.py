@@ -14,8 +14,11 @@ F3  a row takes back at most what of its original row is still unreversed,
     full; read on both UAT sites 23/12/2026) and a standard cost Cancellation
     that reversed the whole issue while its row says 3 leave nothing.
 S-3 every other document is taken back whole or refused at save, in words
-    that say how a part is taken back (a return, a credit or debit note); so
-    is a Stock Entry carrying Additional Costs. A Stock Entry's row is the
+    that say how a part is taken back (a return, a credit or debit note). A
+    Stock Entry carrying Additional Costs is taken back in parts like any
+    other, the costs given back to the cent (with qcs_platform
+    fix/cancelled-costs-in-parts); one may carry several Cancellations (D-127).
+    A Stock Entry's row is the
     original's row in its own place (the platform and project_accounting read
     it by idx); renumbered into another's place it is refused.
 F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
@@ -229,7 +232,7 @@ def _moving_average():
 	_case(_map_delivery, env)
 	_case(_map_receipt, env)
 	_case(_map_invoices, env)
-	_case(_map_additional_costs, env)
+	_case(_map_costs_in_parts, env)
 	_case(_map_un_return, env)
 	_case(_map_uat_history, env)
 	_case(_map_backdated_parts, env)
@@ -532,25 +535,85 @@ def _invoice(doctype, env, it, qty, rate=25):
 	return doc
 
 
-def _map_additional_costs(env):
-	"""A Stock Entry carrying Additional Costs is taken back whole: the
-	platform rounds each part's share of the cost on its own
-	(core/stock/cancelled_costs.py)."""
-	it = env.item("_CQ-MAP-ADDC")
-	account = frappe.get_cached_value("Company", env.company, "stock_adjustment_account")
-	rec = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Receipt",
-		"posting_date": nowdate(), "set_posting_time": 1,
-		"items": [{"item_code": it, "qty": 3, "t_warehouse": env.wh, "basic_rate": 10}],
-		"additional_costs": [{"expense_account": account, "description": "freight", "amount": 50}]})
-	rec.insert(ignore_permissions=True)
-	rec.submit()
-	c = _make("Stock Entry", rec.name)
-	ok, msg = _refused(lambda: _set_qty(c, 1).save(ignore_permissions=True), "Additional Costs", "taken back whole")
-	check("MAP additional costs: 1 of an entry of 3 carrying 50 of freight is refused at save", ok, msg)
-	c.reload()
-	_save_submit(c)
-	check("MAP additional costs: the whole entry back, then nothing to offer",
-		_gl(rec.name, c.name) == {} and not can_take_back("Stock Entry", rec.name), _gl(rec.name, c.name))
+def _expense_account(company, title):
+	name = frappe.db.get_value("Account", {"account_name": title, "company": company})
+	if name:
+		return name
+	parent = frappe.db.get_value("Account", {"company": company, "root_type": "Expense", "is_group": 1,
+		"parent_account": ("is", "set")})
+	return frappe.get_doc({"doctype": "Account", "account_name": title, "company": company,
+		"parent_account": parent}).insert(ignore_permissions=True).name
+
+
+def _costs_in_parts(label, company, wh, items, when=None, actual=None):
+	"""A Material Receipt of two items with freight and a fee, taken back 1 +
+	2 + 3 of its first row, then the rest: the parts end where one whole
+	Cancellation ends on every account, the stock ledger, the balances and
+	the Bins; the costs come back to the cent (the platform gives each part
+	its share of what is left of every cost); and each part's stock leg is
+	its stock ledger row."""
+	def build():
+		first, second = items()
+		freight, fee = _expense_account(company, "_CQ Freight"), _expense_account(company, "_CQ Fee")
+		rec = frappe.get_doc({"doctype": "Stock Entry", "company": company, "stock_entry_type": "Material Receipt",
+			"posting_date": str(when or nowdate()), "set_posting_time": 1,
+			"items": [{"item_code": first, "qty": 7, "t_warehouse": wh, "basic_rate": 11.11},
+				{"item_code": second, "qty": 3, "t_warehouse": wh, "basic_rate": 9.99}],
+			"additional_costs": [{"expense_account": freight, "description": "freight", "amount": 80},
+				{"expense_account": fee, "description": "fee", "amount": 20}]})
+		rec.insert(ignore_permissions=True)
+		rec.submit()
+		return (first, second), rec, (freight, fee)
+
+	def book(its, names):
+		out = _book(its[0], names)
+		out["balances"] = {it: _book(it, names)["balances"] for it in its}
+		out["bins"] = {it: _book(it, names)["bins"] for it in its}
+		return out
+
+	frappe.db.savepoint("cq_costs")
+	its, rec, accounts = build()
+	whole = _save_submit(_make("Stock Entry", rec.name))
+	want = book(its, [whole.name])
+	frappe.db.rollback(save_point="cq_costs")
+	its, rec, accounts = build()
+	names = []
+	for q in (1, 2, 3):
+		c = _make("Stock Entry", rec.name)
+		c.items = [r for r in c.items if r.idx == 1]
+		c.items[0].qty = q
+		names.append(_save_submit(c).name)
+	rest = _make("Stock Entry", rec.name)
+	check(f"{label}: after 1 + 2 + 3 of the first row, the rest is 1 of it and the 3 of the second",
+		[(r.idx, flt(r.qty)) for r in rest.items] == [(1, 1), (2, 3)], [(r.idx, flt(r.qty)) for r in rest.items])
+	names.append(_save_submit(rest).name)
+	got = book(its, names)
+	check(f"{label}: the parts end where one whole Cancellation ends, on every account, stock ledger, balance and Bin",
+		got == want, (got, want))
+	given = [-flt(frappe.db.get_value("Stock Entry", n, "total_additional_costs")) for n in names]
+	check(f"{label}: the parts give back the 100 of costs to the cent ({given})", flt(sum(given), 2) == 100, given)
+	check(f"{label}: nothing is left on the freight and fee accounts",
+		all(not _gl(rec.name, *names).get(a) for a in accounts), _gl(rec.name, *names))
+	stock = _accounts_of_stock(company)
+	legs = [(flt(sum(v for a, v in _gl(n).items() if a in stock), 2), flt(sum(v for _q, v in _sle(n)), 2)) for n in names]
+	check(f"{label}: each part's stock leg is its stock ledger row", all(g == s_ for g, s_ in legs), legs)
+	# the cost legs core posts come from the part's own rows: the part's
+	# value on the books is what those rows show, to the cent
+	where, sign = actual or (stock, -1)
+	shown = [(flt(sum(v for a, v in _gl(n).items() if a in where), 2),
+		sign * flt(sum(flt(r.amount) for r in frappe.get_doc("Stock Entry", n).items), 2)) for n in names]
+	check(f"{label}: each part is booked at what its rows show, basic and costs ({shown})",
+		all(g == r_ for g, r_ in shown), shown)
+	frappe.db.rollback(save_point="cq_costs")
+
+
+def _accounts_of_stock(company):
+	return set(frappe.get_all("Account", filters={"company": company, "account_type": "Stock", "is_group": 0}, pluck="name"))
+
+
+def _map_costs_in_parts(env):
+	_costs_in_parts("MAP costs in parts", env.company, env.wh,
+		lambda: (env.item("_CQ-MAP-COST-A"), env.item("_CQ-MAP-COST-B")))
 
 
 def _map_un_return(env):
@@ -724,7 +787,7 @@ def _standard_cost():
 	for case in (_std_stock_entry_same_month, _std_issue_later_month, _std_issue_later_month_settled,
 			_std_receipt_later_settled, _std_sr_then_whole, _std_thirds, _std_delivery, _std_receipt,
 			_std_rejected_receipt, _std_un_return, _std_whole_unchanged, _std_old_whole_history,
-			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts):
+			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts, _std_costs_in_parts):
 		_case(case, env)
 
 
@@ -961,6 +1024,15 @@ def _std_un_return(env):
 	c.reload()
 	ok, msg = _refused(lambda: _set_qty(c, 1).save(ignore_permissions=True), "a return is taken back whole")
 	check("STD un-return: 1 of a return of 4 is refused at save - a return is taken back whole", ok, msg)
+
+
+def _std_costs_in_parts(env):
+	def items():
+		p = _std_setup()
+		return _std_item("_CQ-STD-COST-A", p, sc=11), _std_item("_CQ-STD-COST-B", p, sc=9)
+
+	srbnb = frappe.get_cached_value("Company", pack.COMPANY, "stock_received_but_not_billed")
+	_costs_in_parts("STD costs in parts", pack.COMPANY, env.wh, items, actual=({srbnb}, 1))
 
 
 def _std_transfer_parts(env):
