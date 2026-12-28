@@ -571,9 +571,13 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 	bridge it did not name came back twice or not at all.
 
 	`prior`: what earlier Cancellations of the same row took back (signed as
-	`qty`). Each figure of this part is then the rounded one up to `prior +
-	qty` less the rounded one up to `prior`, so the parts come to the cent
-	of one whole Cancellation."""
+	`qty`). Each figure of this part is then the whole's own expression on
+	the figures so far - the cost changes at (prior + qty) units; quantity so
+	far x standard less the stock effect so far, rounded once - less the same
+	figure before this part, so the parts come to the cent of one whole
+	Cancellation, at a half-cent tie too (W11 conformance R275: 7 x 10.335 =
+	72.345 taken back 1 + 2 + 4 left a cent on the Reserve when each part
+	rounded quantity x standard before taking its stock effect off)."""
 	from periodic_valuation.shared.periods import get_period
 
 	company, today = engine.company, current_period_day(engine.company)
@@ -588,6 +592,21 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 		if not prior:
 			return qty * rate
 		return r2((prior + qty) * rate) - r2(prior * rate)
+
+	# the rows of the earlier parts: what they posted to the stock value, and
+	# how much of it was this step's own give-back
+	earlier = {(m.source_docname, m.source_detail_name) for m in frappe.get_all("Inventory Valuation Event",
+		filters={"reversal_of": orig.name, "is_cancelled": 0, "source_docname": ("!=", source[1])},
+		fields=["source_docname", "source_detail_name"])} if prior else set()
+	posted = frappe.get_all("Inventory Valuation Event", filters={**engine._scope_filters(), "is_cancelled": 0,
+		"source_docname": ("in", sorted({d for d, _r in earlier}))}, fields=["source_docname", "source_detail_name",
+		"total_sc", "std_trans", "reversal_of", "period_year", "period_month"]) if earlier else []
+
+	def before(month, label):
+		mine = [r for r in posted if (r.source_docname, r.source_detail_name) in earlier
+			and (int(r.period_year), int(r.period_month)) <= month]
+		return (flt(sum(flt(r.total_sc) for r in mine), 2),
+			flt(sum(flt(r.total_sc) for r in mine if r.std_trans == label and not r.reversal_of), 2))
 
 	def post(trans, day, amount, to_target=None):
 		amount = r2(amount)
@@ -616,7 +635,14 @@ def _revalue_returned_quantity(engine, sle, source, orig, qty, cd, mirror_period
 		# the one in force today (a release switch changed it inside the month)
 		at = today if month == (today.year, today.month) else frappe.utils.get_last_day(f"{month[0]}-{month[1]:02d}-01")
 		standard = flt(get_active_standard_cost(company, engine.item_code, engine.physical_warehouse, at).standard_cost)
-		post(label, day, priced(standard) - _stock_effect(engine, source, month))
+		if not prior:
+			post(label, day, qty * standard - _stock_effect(engine, source, month))
+		else:
+			effect, given = before(month, label)
+			# the stock effect so far is a sum of cents: rounded to them, the
+			# last part meets the whole's own figures to the last digit
+			so_far = flt(effect - given + _stock_effect(engine, source, month), 2)
+			post(label, day, r2((prior + qty) * standard - so_far) - given)
 		done = month
 
 
@@ -848,7 +874,7 @@ def _post_companion_if_needed(engine, controller, sle, trans, qty, sc_original, 
 		book_revaluation(engine, on, companion_value, source, stock_uom=sle.get("stock_uom"))
 
 
-def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
+def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today, before=0.0):
 	"""DR-50 (amended 05/10/2026), late entries: a movement dated before a
 	cost switch that happened at release keeps the cost in force on its date,
 	but the release revalued the stock on hand without it. Bridge the
@@ -865,7 +891,10 @@ def _bridge_release_switch(engine, posting_date, qty, sc_posted, source, today):
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
 	if not current.switch_on_release:
 		return
-	amount = r2(qty * (flt(current.standard_cost) - flt(sc_posted)))
+	# `before`: the quantity of the same issue taken back before, in parts
+	# (an SR - Future part): the bridge so far, less the bridge before it
+	change = flt(current.standard_cost) - flt(sc_posted)
+	amount = r2((before + qty) * change) - r2(before * change) if before else r2(qty * change)
 	if not amount:
 		return
 	engine.post(trans="Rev Rel", posting_date=today, source=source, ref=source[1],

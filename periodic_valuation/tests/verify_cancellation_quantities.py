@@ -32,11 +32,20 @@ F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
     companion, an issue cancelled in its own previous month (DR-75), thirds to
     the cent in GL, events and stock ledger (M-1). The further draft is built
     from the original's rows and keeps each row's own rate (S-1, M-2).
+    Parts at a half-cent tie end where the whole ends under every rounding
+    method a site can have: 7 x 10.335 taken back 1 + 2 + 4 after the
+    standard changed today, and under a legacy release switch; 2.5 x 10.33.
+    The moving average kernel refuses more than is left itself with the save
+    check off; a row no kernel posted answers from the Cancellations' rows.
 S-8 a receipt with a rejected quantity is refused in words that say so.
 F2  DR-74 recovers at the issue's unrounded cost (handoff A46): 1,155 / 9 =
     128.3333 a unit, 2 of 5 returned recover 256.67 and 385.00 stays - by a
     Cancellation of the issue of 2, and by a sale returned +2, +1 and -1,
-    settled before the returns or after them (Rev Fut-Re).
+    settled before the returns or after them (Rev Fut-Re). An issue taken
+    back in parts is priced on the quantity back so far: the issue of 3 in
+    thirds gives 128.33, 128.34, 128.33 and leaves 256.67 consumed. A return
+    posted before the fix at a cent-rounded cost gets one Rev Fut-Re of the
+    difference at its next sync, and nothing at the one after.
 A whole Cancellation posts what it always posted (its figures are checked
 here; the existing cancellation suites hold the rest).
 
@@ -48,6 +57,7 @@ post, and this bench has no subcontracting fixture.
 Every case rolls back to its own savepoint; run on a throwaway site.
 """
 
+import contextlib
 import traceback
 
 import frappe
@@ -237,6 +247,8 @@ def _moving_average():
 	_case(_map_uat_history, env)
 	_case(_map_backdated_parts, env)
 	_case(_map_previous_month_parts, env)
+	_case(_map_core_row, env)
+	_case(_map_kernel_refuses, env)
 
 
 def _map_pr(env, item, qty, rate):
@@ -768,6 +780,50 @@ def _map_previous_month_parts(env):
 		when=add_days(_map_previous_period(env), 6))
 
 
+def _map_core_row(env):
+	"""R251: a row no kernel posts (an item core values) answers what is left
+	from the rows of the submitted Cancellations."""
+	code = "_CQ-FIFO"
+	if not frappe.db.exists("Item", code):
+		frappe.get_doc({"doctype": "Item", "item_code": code, "item_name": code,
+			"item_group": frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
+			"stock_uom": "Nos", "is_stock_item": 1, "valuation_method": "FIFO"}).insert(ignore_permissions=True)
+	rec = _se(env.company, "Material Receipt", code, 4, env.wh, basic_rate=10)
+	check("core row: the receipt of an item core values posts no valuation event", not _ives(rec.name))
+	ok, msg = _refused(lambda: _hand_made(rec, 6).insert(ignore_permissions=True), "takes back at most what is left",
+		"<strong>4</strong>")
+	check("core row: 6 of its 4 is refused at save - 4 left", ok, msg)
+	c = _hand_made(rec, 3)
+	c.insert(ignore_permissions=True)
+	c.submit()
+	ok, msg = _refused(lambda: _hand_made(rec, 2).insert(ignore_permissions=True), "takes back at most what is left",
+		"<strong>1</strong>")
+	check("core row: after 3, 2 is refused at save - 1 left, read from the Cancellation's row", ok, msg)
+	nxt = _make("Stock Entry", rec.name)
+	check("core row: the next Cancellation offers the 1 left", [flt(r.qty) for r in nxt.items] == [1],
+		[flt(r.qty) for r in nxt.items])
+
+
+def _map_kernel_refuses(env):
+	"""R280: with the save check off, the moving average kernel refuses more
+	than is left itself; nothing posts."""
+	from periodic_valuation.periodic_moving_average import cancellation as canc
+
+	it = env.item("_CQ-MAP-KERNEL")
+	_map_pr(env, it, 20, 10)
+	issue = _se(env.company, "Material Issue", it, 4, env.wh)
+	was = canc.validate_cancellation_quantities
+	canc.validate_cancellation_quantities = lambda doc, method=None: None
+	try:
+		c = _hand_made(issue, 6)
+		c.insert(ignore_permissions=True)
+		ok, msg = _refused(lambda: c.submit(), "left to take back")
+	finally:
+		canc.validate_cancellation_quantities = was
+	check("MAP kernel: 6 of an issue of 4 with the save check off is refused at submit, the Bin still 16",
+		ok and _bin(it, env.wh) == 16, (msg, _bin(it, env.wh)))
+
+
 # ------------------------------------------------------- standard cost
 def _std_setup():
 	today = getdate(nowdate())
@@ -789,7 +845,7 @@ def _standard_cost():
 	for case in (_std_stock_entry_same_month, _std_issue_later_month, _std_issue_later_month_settled,
 			_std_receipt_later_settled, _std_sr_then_whole, _std_thirds, _std_delivery, _std_receipt,
 			_std_rejected_receipt, _std_un_return, _std_whole_unchanged, _std_old_whole_history,
-			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts, _std_costs_in_parts):
+			_std_transfer_parts, _std_ytd_parts, _std_cost_changed_parts, _std_costs_in_parts, _std_ties):
 		_case(case, env)
 
 
@@ -1037,6 +1093,80 @@ def _std_costs_in_parts(env):
 	_costs_in_parts("STD costs in parts", pack.COMPANY, env.wh, items, actual=({srbnb}, 1))
 
 
+@contextlib.contextmanager
+def _rounding(method):
+	"""Every amount rounded by `method` (System Settings > Rounding Method)
+	for the length of the block."""
+	frappe.get_system_settings("rounding_method")
+	held = frappe.local.system_settings
+	frappe.local.system_settings = frappe._dict(held.as_dict() if hasattr(held, "as_dict") else dict(held or {}),
+		rounding_method=method)
+	try:
+		yield
+	finally:
+		frappe.local.system_settings = held
+
+
+ROUNDINGS = ("Banker's Rounding (legacy)", "Banker's Rounding", "Commercial Rounding")
+
+
+def _std_ties(env):
+	"""R275 / R276: parts at a half-cent tie end where the whole ends, under
+	every rounding method a site can have - an issue of 7 of this month whose
+	standard changed today from 10 to 10.335 (72.345), taken back 1 + 2 + 4;
+	the same receipt under a legacy release switch to 10.335 (1 + 2 + 4, 3 +
+	4) and 10.337; a fractional quantity, 2.5 x 10.33 (25.825), 1 + 1.5."""
+	from periodic_valuation.tests import verify_std_legacy_release_switch as legacy
+
+	today = getdate(nowdate())
+	early = add_days(get_first_day(today), 1)
+
+	def changed_today(cost, qty=7, uom="Nos"):
+		def build():
+			p = _std_setup()
+			it = _std_item(f"_CQ-STD-TIE-{uom}", p, sc=10) if uom == "Nos" else _std_kg_item(p)
+			pack.make_pr(it, env.wh, 30, 10, posting_date=str(add_days(p.prev, 1)))
+			issue = _se(pack.COMPANY, "Material Issue", it, qty, env.wh, posting_date=add_days(p.cur, 1))
+			pack.scv_release(it, p.cur.year, p.cur.month, cost)
+			return it, issue
+		return build
+
+	def switched(cost):
+		def build():
+			p = _std_setup()
+			it = pack.std_item("_CQ-STD-SWITCH")
+			legacy._cost_as_before(it, p.prev, 10)
+			pack.make_pr(it, env.wh, 30, 10, posting_date=str(early))
+			rec = _se(pack.COMPANY, "Material Receipt", it, 7, env.wh, posting_date=early, basic_rate=10)
+			legacy._switched(it, cost, today)
+			return it, rec
+		return build
+
+	for method in ROUNDINGS:
+		with _rounding(method):
+			_parts_vs_whole(f"STD tie ({method}): an issue of 7, its standard changed today to 10.335",
+				changed_today(10.335), (1, 2, 4), when=today)
+			_parts_vs_whole(f"STD tie ({method}): an issue of 2.5, its standard changed today to 10.33",
+				changed_today(10.33, qty=2.5, uom="Kg"), (1, 1.5), when=today)
+			_parts_vs_whole(f"STD tie ({method}): a receipt of 7 under a release switch to 10.335",
+				switched(10.335), (1, 2, 4), when=today)
+	_parts_vs_whole("STD release switch to 10.335, 3 + 4", switched(10.335), (3, 4), when=today)
+	_parts_vs_whole("STD release switch to 10.337, 1 + 2 + 4", switched(10.337), (1, 2, 4), when=today)
+
+
+def _std_kg_item(p):
+	code = "_CQ-STD-TIE-KG"
+	if not frappe.db.exists("UOM", "_CQ Kg"):
+		frappe.get_doc({"doctype": "UOM", "uom_name": "_CQ Kg", "must_be_whole_number": 0}).insert(ignore_permissions=True)
+	if not frappe.db.exists("Item", code):
+		frappe.get_doc({"doctype": "Item", "item_code": code, "item_name": code,
+			"item_group": frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
+			"stock_uom": "_CQ Kg", "is_stock_item": 1, "valuation_method": "Periodic Standard Cost",
+			"settlement_view": "MTD"}).insert(ignore_permissions=True)
+	pack.scv_release(code, p.prev.year, p.prev.month, 10)
+	return code
+
+
 def _std_transfer_parts(env):
 	"""S-7: a company-scope standard cost transfer taken back 2 + 1."""
 	def build():
@@ -1058,10 +1188,7 @@ def _std_ytd_parts(env):
 	"""S-7: a year-to-date item's issue of a settled month, taken back 2 + 3
 	in the next (the same fiscal year: an exact reversal)."""
 	from periodic_valuation.periodic_standard_cost.engine import StdEngine
-
-	if add_months(get_first_day(nowdate()), -1).year != getdate(nowdate()).year:
-		print("SKIP STD YTD parts: the previous month is in the prior fiscal year")
-		return
+	from periodic_valuation.tests.clock import steady
 
 	def build():
 		p = _std_setup()
@@ -1073,7 +1200,10 @@ def _std_ytd_parts(env):
 			source=("Inventory Period", p.pp))
 		return it, issue
 
-	_parts_vs_whole("STD year-to-date issue of a settled month", build, (2, 3), when=getdate(nowdate()))
+	# in January the previous month is in the prior fiscal year: the case runs
+	# on the last day of a month whose previous month is in the same year
+	with steady(same_year=True):
+		_parts_vs_whole("STD year-to-date issue of a settled month", build, (2, 3), when=getdate(nowdate()))
 
 
 def _std_cost_changed_parts(env):
@@ -1150,7 +1280,8 @@ def _previous_period_returns():
 	wh, _wh2 = pack.ensure_company()
 	frappe.db.commit()
 	env = frappe._dict(wh=wh, a=_accounts())
-	for case in (_a46_issue, _a46_sale_settled_first, _a46_sale_settled_after, _a46_return_taken_back_in_part):
+	for case in (_a46_issue, _a46_sale_settled_first, _a46_sale_settled_after, _a46_return_taken_back_in_part,
+			_a46_issue_in_thirds, _a46_return_before_the_fix):
 		_case(case, env)
 
 
@@ -1246,3 +1377,46 @@ def _a46_return_taken_back_in_part(env):
 	fut = [flt(e.total_ac) for e in _ives(ret.name) if e.std_trans == "Rev Fut-Re"]
 	check("A46 part: the return taken back whole brings no Rev Fut-Re, 641.67 stays consumed",
 		fut == [] and _consumed(it) == 641.67, (fut, _consumed(it)))
+
+
+def _a46_issue_in_thirds(env):
+	"""R278: the issue of 3 at 128.334 a unit (not a whole cent), its month
+	settled, taken back next month in three parts of 1, posts what the issue
+	taken back whole posts - 385.00, not 3 x 128.33 = 384.99 - and 256.67
+	stays consumed."""
+	today = getdate(nowdate())
+
+	def build():
+		p, it, (three, _two) = _a46_month(env, "_CQ-A46-THIRDS")
+		_settle(it, p)
+		return it, three
+
+	def after(names):
+		sr = [flt(e.total_ac) for n in names for e in _ives(n) if e.std_trans == "SR - Future"]
+		check(f"A46 thirds: the parts come back at 128.33, 128.34 and 128.33 ({sr})", sr == [128.33, 128.34, 128.33], sr)
+		check("A46 thirds: 256.67 stays consumed", _consumed(it_of(names)) == 256.67, _consumed(it_of(names)))
+
+	def it_of(names):
+		return frappe.db.get_value("Stock Entry Detail", {"parent": names[0]}, "item_code")
+
+	_parts_vs_whole("A46 issue of 3 at 128.334, in thirds", build, (1, 1, 1), when=today, after=after)
+
+
+def _a46_return_before_the_fix(env):
+	"""R289: a return posted before the fix, at a unit cost rounded to the
+	cent (2 x 128.33 = 256.66), gets one Rev Fut-Re of the difference at its
+	next sync, and nothing at the one after."""
+	from periodic_valuation.periodic_standard_cost.previous_period_returns import sync_scope
+
+	p, it, (dn,) = _a46_month(env, "_CQ-A46-OLD", sale=True)
+	_settle(it, p)
+	ret = _return_of("Delivery Note", dn, 2, posting_date=p.today)
+	sr = next(e for e in _ives(ret.name) if e.std_trans == "SR - Future")
+	frappe.db.set_value("Inventory Valuation Event", sr.name, {"total_ac": 256.66, "actual_cost": 128.33},
+		update_modified=False)
+	sync_scope(pack.COMPANY, it)
+	first = [flt(e.total_ac) for e in _ives(ret.name) if e.std_trans == "Rev Fut-Re"]
+	sync_scope(pack.COMPANY, it)
+	second = [flt(e.total_ac) for e in _ives(ret.name) if e.std_trans == "Rev Fut-Re"]
+	check("A46 old return: its next sync brings it to 256.67 with one Rev Fut-Re of 0.01, the one after posts nothing",
+		first == [0.01] and second == [0.01], (first, second))

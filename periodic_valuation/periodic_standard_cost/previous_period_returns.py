@@ -130,7 +130,14 @@ def _issue_expense_account(engine, orig):
 
 # ---------------------------------------------------------------- posting
 def post_previous_period_return(controller, engine, sle, period, orig, qty, posting_date, source):
-	"""Post SR - Future for `qty` (> 0) of `orig` coming back on `posting_date`."""
+	"""Post SR - Future for `qty` (> 0) of `orig` coming back on `posting_date`.
+
+	An issue taken back in parts - Cancellations in part, returns of part -
+	is priced on the quantity taken back so far: each amount is the rounded
+	figure for the quantity so far less the rounded figure for the quantity
+	before this part, so the parts come to the cent of the issue taken back
+	whole (W11 conformance R278: the issue of 3 at 128.334 in thirds gave
+	128.33 three times, 384.99 against 385.00)."""
 	from periodic_valuation.periodic_standard_cost.kernel import _bridge_release_switch, _write_sle_and_state
 	from periodic_valuation.shared.event_gl import post_event_gl
 	from periodic_valuation.shared.periods import current_period_day, is_backdate_period
@@ -139,13 +146,19 @@ def post_previous_period_return(controller, engine, sle, period, orig, qty, post
 	scv = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, posting_date)
 	sc_now = flt(scv.standard_cost)
 	cost, sc_posted = historical_unit_cost(engine, orig)
-	total_sc, total_ac = r2(qty * sc_now), r2(qty * cost)
+	before = returned_before(engine, orig)
+
+	def priced(rate):
+		return r2((before + qty) * rate) - r2(before * rate) if before else r2(qty * rate)
+
+	total_sc, total_ac = priced(sc_now), priced(cost)
 	ive = engine.post(trans=SR_FUTURE, posting_date=posting_date, qty=qty, sc=sc_now, ac=cost, source=source,
 		cost_version=scv.name, post_gl=False, posting_intent="RETURN_WITH_REFERENCE",
+		**({"t_sc_override": total_sc, "t_ac_override": total_ac} if before else {}),
 		extra={"reason_code": "previous_period_return", "reference_receipt_event": orig.name,
 			"original_period": f"{orig.period_year}-{int(orig.period_month):02d}"})
 	a = engine.accounts()
-	at_posted = r2(qty * sc_posted)
+	at_posted = priced(sc_posted)
 	legs = [(a.stock, total_sc), (_issue_expense_account(engine, orig), -at_posted),
 		(a.cogs_adj, -r2(total_ac - at_posted)), (a.reserve, -r2(total_sc - total_ac))]
 	post_event_gl(ive, [(acct, amt, a.stock if acct != a.stock else a.reserve) for acct, amt in legs if r2(amt)],
@@ -163,10 +176,23 @@ def post_previous_period_return(controller, engine, sle, period, orig, qty, post
 
 	today = current_period_day(engine.company)
 	if is_backdate_period(period):
-		bridge_backdated_return(engine, sle, qty, sc_now, source, today)
+		bridge_backdated_return(engine, sle, qty, sc_now, source, today, before=before)
 	else:
-		_bridge_release_switch(engine, posting_date, qty, sc_now, source, today)
+		_bridge_release_switch(engine, posting_date, qty, sc_now, source, today, before=before)
 	return ive
+
+
+def returned_before(engine, orig, exclude=None):
+	"""The quantity of issue `orig` standing as SR - Future already (its
+	earlier parts back), less what was undone."""
+	returns = frappe.get_all("Inventory Valuation Event", filters={"reference_receipt_event": orig.name,
+		"std_trans": SR_FUTURE, "is_cancelled": 0}, fields=["name", "qty_adj", "source_docname"])
+	returns = [r for r in returns if not exclude or r.name not in exclude]
+	if not returns:
+		return 0.0
+	undone = frappe.get_all("Inventory Valuation Event", filters={"reversal_of": ("in", [r.name for r in returns]),
+		"is_cancelled": 0}, fields=["qty_adj"])
+	return flt(sum(flt(r.qty_adj) for r in returns) + sum(flt(u.qty_adj) for u in undone), 6)
 
 
 def _count_reversed_later(engine, orig, qty):
@@ -188,7 +214,7 @@ def uncount_reversed_later(engine, sr_event, qty):
 		_count_reversed_later(engine, orig, -abs(flt(qty)))
 
 
-def bridge_backdated_return(engine, sle, qty, sc_posted, source, today, skip_zero=False):
+def bridge_backdated_return(engine, sle, qty, sc_posted, source, today, skip_zero=False, before=0.0):
 	"""DR-73: a return dated in the previous open period carries into the
 	current period at its own standard; the current period's stock stands at
 	its standard, so the difference is bridged - qty (signed: + back in, -
@@ -203,7 +229,9 @@ def bridge_backdated_return(engine, sle, qty, sc_posted, source, today, skip_zer
 	# the standard in force today, which the stock is carried at: on day 1 a
 	# cost that switched inside the month (before 06/10/2026) was still the old one
 	current = get_active_standard_cost(engine.company, engine.item_code, engine.physical_warehouse, today)
-	amount = r2(flt(qty) * (flt(current.standard_cost) - flt(sc_posted)))
+	change = flt(current.standard_cost) - flt(sc_posted)
+	# `before`: the quantity of the same issue taken back before, in parts
+	amount = r2((before + flt(qty)) * change) - r2(before * change) if before else r2(flt(qty) * change)
 	if skip_zero and not amount:
 		return
 	engine.post(trans=RETURN_BRIDGE, posting_date=on, qty=abs(flt(qty)), sc=current.standard_cost, ac=sc_posted,
@@ -232,12 +260,17 @@ def sync_previous_period_returns(engine):
 	reversed_ = set(frappe.get_all("Inventory Valuation Event", filters={
 		**engine._scope_filters(), "reversal_of": ("in", [r.name for r in returns])}, pluck="reversal_of"))
 	a = engine.accounts()
+	# the standing returns of one issue are its parts: each is brought to the
+	# figure for the quantity back so far less the figure before it
+	so_far = {}
 	for sr in returns:
 		# a return is taken back whole or not at all (cancellation.py), so an
 		# SR - Future reversed at all no longer stands
 		if sr.name in reversed_:
 			continue
 		qty = flt(sr.qty_adj)
+		before = so_far.get(sr.reference_receipt_event, 0.0)
+		so_far[sr.reference_receipt_event] = flt(before + qty, 6)
 		orig = frappe.get_doc("Inventory Valuation Event", sr.reference_receipt_event)
 		cost, _posted = historical_unit_cost(engine, orig)
 		# what its expense was brought to so far: the return's own amount and
@@ -248,7 +281,7 @@ def sync_previous_period_returns(engine):
 		# the quantity at the issue's cost, rounded once, less what is booked
 		# so far (it multiplied the change of a unit cost rounded to the cent,
 		# W11 F2)
-		amount = r2(r2(qty * cost) - booked)
+		amount = r2(r2((before + qty) * cost) - r2(before * cost) - booked)
 		applied = flt(booked / qty, 6)
 		if not amount:
 			continue

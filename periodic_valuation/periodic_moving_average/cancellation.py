@@ -350,14 +350,18 @@ QTY_FIELDS = ("qty", "transfer_qty", "stock_qty", "received_qty", "received_stoc
 # original's row at the same idx (core/stock/cancelled_costs.py, settlement/
 # reversals.py `_row_map`), so the row there must be this row
 SAME_ROW = ("item_code", "s_warehouse", "t_warehouse", "uom", "conversion_factor", "expense_account")
-# how a part of each document is taken back instead
-FOR_A_PART = {
-	"Purchase Receipt": "make a Purchase Return of it",
-	"Delivery Note": "make a Sales Return of it",
-	"Purchase Invoice": "make a Debit Note of it",
-	"Sales Invoice": "make a Credit Note of it",
-	"Subcontracting Receipt": "make a return of it",
-}
+def _for_a_part(doctype):
+	"""How a part of each document is taken back instead (each phrase a
+	literal, for the translations)."""
+	if doctype == "Purchase Receipt":
+		return _("make a Purchase Return of it")
+	if doctype == "Delivery Note":
+		return _("make a Sales Return of it")
+	if doctype == "Purchase Invoice":
+		return _("make a Debit Note of it")
+	if doctype == "Sales Invoice":
+		return _("make a Credit Note of it")
+	return _("make a return of it")
 
 
 def _cancellations(doctype, name, include_drafts=False, exclude=None):
@@ -642,13 +646,14 @@ def _refuse_rows_out_of_place(doc, original, pairs):
 	from qcs_platform.ledger import attribution as attr
 
 	for row, theirs in pairs:
-		differs = [] if theirs is not None else ["no row {0}".format(row.idx)]
+		differs = [] if theirs is not None else [_("no row {0}").format(row.idx)]
 		if theirs is not None:
-			differs = [row.meta.get_label(f) for f in SAME_ROW if row.meta.has_field(f)
+			differs = [_label(row, f) for f in SAME_ROW if row.meta.has_field(f)
 				and (row.get(f) or None) != (theirs.get(f) or None)
 				and not (f == "conversion_factor" and flt(row.get(f)) == flt(theirs.get(f)))]
 			mine, its = attr.row_attribution(doc, row), attr.row_attribution(original, theirs)
-			differs += [f for f in attr.attribution_fields() if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
+			differs += [_label(row, f) for f in attr.attribution_fields()
+				if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
 		if differs:
 			frappe.throw(
 				_("Row {0} of this Cancellation is not row {0} of {1} ({2}). A Cancellation takes back the "
@@ -656,6 +661,15 @@ def _refuse_rows_out_of_place(doc, original, pairs):
 					"may be less.").format(row.idx, original.name, ", ".join(differs)),
 				title=_("Not the Original's Row"),
 			)
+
+
+def _label(row, fieldname):
+	"""What the form calls a field of the row: its label, an accounting
+	dimension's own label where the row has no such field."""
+	if row.meta.has_field(fieldname):
+		return _(row.meta.get_label(fieldname))
+	label = frappe.db.get_value("Accounting Dimension", {"fieldname": fieldname}, "label")
+	return _(label) if label else _(fieldname.replace("_", " ").title())
 
 
 def _refuse_more_than_left(doc, original, w, state):
@@ -680,7 +694,7 @@ def _refuse_part(doc, original, w, state):
 		how = _("enter a new {0} for what goes the other way again").format(_(doc.doctype))
 	else:
 		why = _("a {0} is taken back whole or not at all").format(_(doc.doctype))
-		how = _(FOR_A_PART.get(doc.doctype, "make a return of it"))
+		how = _for_a_part(doc.doctype)
 	frappe.throw(
 		_("Row {0} of {1} has {2} {3} of {4} to take back and this Cancellation takes back {5}: {6}. A "
 			"Cancellation is the exact mirror of its document; to take back a part, {7}.").format(
