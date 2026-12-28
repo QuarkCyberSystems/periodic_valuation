@@ -201,9 +201,11 @@ PLATFORM_CONTRACT = "0.2"
 # cancelled_costs_in_parts (D-127): a Stock Entry with Additional Costs is taken back in
 # parts, and the platform gives each part its share of every cost; before it a part's
 # costs were rounded on their own (76.65 back of 76.67, 0.02 left on the row's account)
+# cancellation_mirror: a document carrying the reversal pair is refused at save unless it is
+# its original's Cancellation (validate_cancellation_quantities), by the platform's one test
 REQUIRES = (
 	"P1", "P2", "P2b", "P4", "P6", "P10", "bases:valuation_sockets", "handover_source", "handover_receiver", "posting_guards",
-	"cancelled_costs_in_parts",
+	"cancelled_costs_in_parts", "cancellation_mirror",
 )
 
 

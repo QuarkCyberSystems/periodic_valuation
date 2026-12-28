@@ -263,6 +263,7 @@ def _moving_average():
 	_case(_map_previous_month_parts, env)
 	_case(_map_core_row, env)
 	_case(_map_kernel_refuses, env)
+	_case(_map_not_a_mirror, env)
 
 
 def _map_pr(env, item, qty, rate):
@@ -765,6 +766,10 @@ def _map_costs_stay_repack(env):
 	stands = _stand(fin)
 	check(f"MAP Repack with freight, 1 of raw and 1 of product: the product stands 2 at 73.33 {stands}",
 		stands == (2.0, 73.33), stands)
+	row = next(r for r in frappe.get_doc("Stock Entry", part_name).items if r.item_code == fin)
+	shown = (flt(row.basic_amount), flt(row.additional_cost, 2), flt(row.amount), flt(row.valuation_rate, 2))
+	check(f"MAP Repack with freight, 1 of raw and 1 of product: the Cancellation's product row shows what it posts "
+		f"(basic, costs, amount, rate {shown})", shown == (20.0, 16.67, 36.67, 36.67), shown)
 
 
 def _map_costs_stay_manufacture(env):
@@ -1041,6 +1046,40 @@ def _map_kernel_refuses(env):
 		canc.validate_cancellation_quantities = was
 	check("MAP kernel: 6 of an issue of 4 with the save check off is refused at submit, the Bin still 16",
 		ok and _bin(it, env.wh) == 16, (msg, _bin(it, env.wh)))
+
+
+def _map_not_a_mirror(env):
+	"""R3-S3: a document carrying the reversal pair that is not its
+	original's Cancellation is refused at save (the platform's is_mirror),
+	before the kernel would post the original's mirror: a new receipt of +3
+	naming a receipt of 3 (it would have put stock -3 on a document saying 3
+	received), a new issue naming an issue, and an issue marked a
+	Cancellation that names nothing."""
+	from periodic_valuation.tests.smoke_edges import make_pr
+
+	it = env.item("_CQ-MAP-MIRROR")
+	rec = make_pr(it, env.wh, 3, 10)
+	fake = frappe.copy_doc(rec)
+	fake.is_cancellation, fake.cancellation_against = 1, rec.name
+	ok, msg = _refused(lambda: fake.insert(ignore_permissions=True), "is not", "Cancellation", "its return")
+	check("not a mirror: a new receipt of +3 naming a receipt of 3 is refused at save - it is not its return", ok, msg)
+	issue = _se(env.company, "Material Issue", it, 1, env.wh)
+	other = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
+		"posting_date": nowdate(), "set_posting_time": 1, "is_cancellation": 1, "cancellation_against": rec.name,
+		"items": [{"item_code": it, "qty": 1, "s_warehouse": env.wh}]})
+	ok, msg = _refused(lambda: other.insert(ignore_permissions=True), "Could not find", "Cancellation Against")
+	if not ok:
+		ok, msg = _refused(lambda: other.insert(ignore_permissions=True), "is not", "Cancellation")
+	check("not a mirror: an issue naming a receipt (another doctype) is refused at save", ok, msg)
+	half = frappe.get_doc({"doctype": "Stock Entry", "company": env.company, "stock_entry_type": "Material Issue",
+		"posting_date": nowdate(), "set_posting_time": 1, "is_cancellation": 1,
+		"items": [{"item_code": it, "qty": 1, "s_warehouse": env.wh}]})
+	ok, msg = _refused(lambda: half.insert(ignore_permissions=True), "does not say both")
+	check("not a mirror: an issue marked a Cancellation that names nothing is refused at save", ok, msg)
+	real = _make("Stock Entry", issue.name)
+	real.insert(ignore_permissions=True)
+	check("not a mirror: the issue's own Cancellation saves", bool(real.name))
+	check("not a mirror: nothing posted by the refused ones, the Bin at 2", _bin(it, env.wh) == 2, _bin(it, env.wh))
 
 
 # ------------------------------------------------------- standard cost
@@ -1534,7 +1573,7 @@ def _previous_period_returns():
 	frappe.db.commit()
 	env = frappe._dict(wh=wh, a=_accounts())
 	for case in (_a46_issue, _a46_sale_settled_first, _a46_sale_settled_after, _a46_return_taken_back_in_part,
-			_a46_issue_in_thirds, _a46_return_before_the_fix):
+			_a46_issue_in_thirds, _a46_returns_in_thirds, _a46_return_before_the_fix):
 		_case(case, env)
 
 
@@ -1653,6 +1692,20 @@ def _a46_issue_in_thirds(env):
 		return frappe.db.get_value("Stock Entry Detail", {"parent": names[0]}, "item_code")
 
 	_parts_vs_whole("A46 issue of 3 at 128.334, in thirds", build, (1, 1, 1), when=today, after=after)
+
+
+def _a46_returns_in_thirds(env):
+	"""R3-S7: plain returns of part of a delivery of the settled month are
+	priced on the quantity returned so far too: three Sales Returns of 1 of
+	the delivery of 5 at 128.334 a unit come back at 128.33, 128.34 and
+	128.33 - 385.00, one return of 3's figure, not 3 x 128.33 - and 256.67
+	stays consumed."""
+	p, it, (dn,) = _a46_month(env, "_CQ-A46-RET3", sale=True)
+	_settle(it, p)
+	rets = [_return_of("Delivery Note", dn, 1, posting_date=p.today) for _n in range(3)]
+	sr = [flt(e.total_ac) for r in rets for e in _ives(r.name) if e.std_trans == "SR - Future"]
+	check(f"A46 returns 1 + 1 + 1: they come back at 128.33, 128.34 and 128.33 ({sr})", sr == [128.33, 128.34, 128.33], sr)
+	check("A46 returns 1 + 1 + 1: 256.67 stays consumed", _consumed(it) == 256.67, _consumed(it))
 
 
 def _a46_return_before_the_fix(env):

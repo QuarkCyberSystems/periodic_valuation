@@ -572,11 +572,20 @@ def validate_cancellation_quantities(doc, method=None):
 	- Every document but a Stock Entry of no Work Order is taken back whole:
 	  each row of the original, all that is left of it.
 	- A row received with a rejected quantity is not taken back (it posted
-	  two events of one row; D-125's open item): it is returned instead."""
-	if not doc.get("is_cancellation") or not doc.get("cancellation_against") or doc.doctype not in QUANTITY_DOCTYPES:
+	  two events of one row; D-125's open item): it is returned instead.
+	- A document carrying the pair is its original's Cancellation, as the
+	  platform reads it (`qcs_platform.core.reversal.is_mirror`): a
+	  receipt, delivery or invoice is core's return of its original. A new
+	  receipt of +3 that names a receipt of 3 is not, and would post that
+	  receipt's mirror (stock -3 for a document saying 3 received). Nor is
+	  a document with one of the pair: the kernels read `is_cancellation`
+	  alone."""
+	from qcs_platform.core.reversal import is_mirror
+
+	if doc.doctype not in QUANTITY_DOCTYPES or not (doc.get("is_cancellation") or doc.get("cancellation_against")):
 		return
-	if not frappe.db.exists(doc.doctype, doc.cancellation_against):
-		return
+	if not is_mirror(doc):
+		_refuse_not_a_mirror(doc)
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 	pairs = original_rows(doc, original)
 	if doc.doctype == "Stock Entry":
@@ -610,6 +619,27 @@ def validate_cancellation_quantities(doc, method=None):
 			_refuse_more_than_left(doc, original, w, state)
 		if not part and flt(state.left - w.qty, 6) > 0:
 			_refuse_part(doc, original, w, state)
+
+
+def _refuse_not_a_mirror(doc):
+	against = doc.get("cancellation_against")
+	if not against or not doc.get("is_cancellation"):
+		frappe.throw(
+			_("This {0} is marked as a Cancellation but does not say both that it is one and which document it "
+				"cancels: a Cancellation is made with Create Cancellation on the document it takes back.").format(
+				_(doc.doctype)),
+			title=_("Not a Cancellation"),
+		)
+	if doc.doctype in RETURN_SHAPED:
+		why = _("the Cancellation of a {0} is its return, made with Create Cancellation on {1}").format(
+			_(doc.doctype), against)
+	else:
+		why = _("a Cancellation is made with Create Cancellation on {0}, a submitted {1}").format(against, _(doc.doctype))
+	frappe.throw(
+		_("This {0} names {1} as the document it cancels, but it is not {1}'s Cancellation: {2}.").format(
+			_(doc.doctype), against, why),
+		title=_("Not a Cancellation"),
+	)
 
 
 def _refuse_rows_out_of_place(doc, original, pairs):
