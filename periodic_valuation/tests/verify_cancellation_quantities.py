@@ -46,9 +46,12 @@ R4-S3 every Cancellation sits where its original was posted, on all six
     warehouse cleared by core's return maker, still submits. A document
     taken back whole is its original at its figures too, an item-less row
     included: a credit or debit note at half its rate carrying the pair is
-    refused. A Landed Cost Voucher's or an Item Cost Adjustment's
-    Cancellation is its original's exact copy: one with a charge, a
-    receipt, an amount or a cost centre changed is refused at save.
+    refused. An invoice's Cancellation moves stock as its original did: a
+    sales or purchase invoice's with Update Stock switched off through the
+    API is refused at save and at submit. A Landed Cost Voucher's or an
+    Item Cost Adjustment's Cancellation is its original's exact copy: one
+    with a charge, a receipt, an amount or a cost centre changed is refused
+    at save.
 F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
     of an issue of 4 in the issue's month, in a later month (settled and not),
     a second takes the last 1, a third is refused; with part of an issue back
@@ -295,6 +298,7 @@ def _moving_average():
 	_case(_maker_places_rows, env)
 	_case(_pre_change_drafts, env)
 	_case(_figures_mirror, env)
+	_case(_moves_stock_as_original, env)
 	_case(_subcontracting_rows_in_place, env)
 	_case(_landed_cost_copy, env)
 	_case(_cost_adjustment_copy, env)
@@ -1532,6 +1536,49 @@ def _figures_mirror(env):
 		check(f"{doctype}: the real whole Cancellation from the maker posts -60.00 and nets the invoice to nothing",
 			flt(c.grand_total) == -60 and _net_by_centre(inv.name, c.name) == {}, (c.grand_total,
 				_net_by_centre(inv.name, c.name)))
+
+
+def _moves_stock_as_original(env):
+	"""An invoice's Cancellation moves stock as its original did (Update
+	Stock): a sales invoice of 5 at 12.00 with Update Stock, its
+	Cancellation from the maker with Update Stock switched off through the
+	API, was saved, submitted and posted the money back without the stock
+	(the pair left the stock account -50.00 and the cost of goods sold
+	+50.00 standing, the Bin at 15; platform 4d2a563, de442ee). It is
+	refused at save and at submit, and sent submitted through
+	frappe.client.insert, naming Update Stock, and posts nothing; a purchase
+	invoice's likewise. The real Cancellation of each puts the stock back
+	and nets its invoice to nothing."""
+	from frappe.client import insert
+
+	it = env.item("_CQ-MAP-UPDSTOCK")
+	_map_pr(env, it, 20, 10)
+	for doctype, back in (("Sales Invoice", (5, 50)), ("Purchase Invoice", (-5, -60))):
+		inv = _invoice(doctype, env, it, 5, rate=12)
+		bin_before = _bin(it, env.wh)
+		check(f"{doctype}: the original of 5 at 12.00 moved stock", inv.update_stock == 1 and _sle(inv.name)
+			and abs(_sle(inv.name)[0][0]) == 5, _sle(inv.name))
+		label = _label_of(doctype, "update_stock")
+		_moved(f"{doctype}: its real Cancellation with {label} switched off through the API", inv,
+			_head_edit(update_stock=0), "taken back as it was posted", "does not move stock", label)
+
+		def sent_submitted():
+			c = _make(doctype, inv.name)
+			body = c.as_dict()
+			frappe.delete_doc(doctype, c.name, force=1, ignore_permissions=True)
+			body.pop("name", None)
+			body.update(update_stock=0, docstatus=1)
+			return insert(body)
+
+		ok, msg = _refused(sent_submitted, "taken back as it was posted", label)
+		check(f"{doctype}: ...and sent submitted through frappe.client.insert, refused naming {label}", ok, msg)
+		check(f"{doctype}: ...nothing posted against it, the Bin unchanged", not frappe.db.exists(doctype,
+			{"cancellation_against": inv.name, "docstatus": 1}) and _bin(it, env.wh) == bin_before, _bin(it, env.wh))
+		c = _save_submit(_make(doctype, inv.name))
+		check(f"{doctype}: the real Cancellation moves the stock back {back} and nets the invoice to nothing",
+			c.update_stock == 1 and _sle(c.name) == [back] and _gl(inv.name, c.name) == {}, (_sle(c.name),
+				_gl(inv.name, c.name)))
+	check("the Bin is back at the 20 received", _bin(it, env.wh) == 20, _bin(it, env.wh))
 
 
 def _subcontracting_rows_in_place(env):

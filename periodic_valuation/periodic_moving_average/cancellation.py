@@ -22,7 +22,7 @@ cancellation can never be dated before the document it cancels.
 
 import frappe
 from frappe import _
-from frappe.utils import flt, nowdate
+from frappe.utils import cint, flt, nowdate
 
 from qcs_platform.core.reversal import RETURN_MIRRORED, is_cancellation, reversed_ones
 
@@ -373,6 +373,12 @@ ROW_PLACE = ("item_code", "uom", "conversion_factor", "s_warehouse", "t_warehous
 # warehouse and a Stock Entry's default warehouses are not held: core only
 # fills an empty row warehouse from them, and every row's warehouses are held.
 HEADER_PLACE = ("project", "cost_center")
+# ...and, on a sales or purchase invoice, whether it moves stock (Update
+# Stock): core posts the invoice's stock ledger and its stock legs from it. A
+# sales invoice's Cancellation with it switched off took the money back and
+# left the stock out, the pair leaving the stock account and the cost of goods
+# sold standing; so the Cancellation carries its original's.
+MOVES_STOCK = "update_stock"
 # A document taken back whole (every doctype but a Stock Entry) is its
 # original's mirror at its figures too, on every row - a row without an item
 # and a service row included - and in its totals and its taxes: a credit note
@@ -602,7 +608,8 @@ def validate_cancellation_quantities(doc, method=None):
 	before anything posts, for both methods.
 
 	- The document is its original taken back as it was posted
-	  (`refuse_unlike_original`): its header, and each row - stock or not,
+	  (`refuse_unlike_original`): its header (an invoice's Update Stock
+	  among it), and each row - stock or not,
 	  with an item or without - where its original row sits (ROW_PLACE:
 	  item, unit, warehouses, account, cost centre, project, every
 	  accounting dimension; and the row's attribution as core posts it);
@@ -688,7 +695,8 @@ def _differs(fieldname, mine, its):
 
 def refuse_unlike_original(doc, original, pairs):
 	"""A Cancellation takes its original back as it was posted: its header
-	where the original's sits, every row where its original row sits
+	where the original's sits and, on an invoice, moving stock as the
+	original did (MOVES_STOCK), every row where its original row sits
 	(ROW_PLACE, and the row's attribution as core posts it), and - for a
 	document taken back whole - every row's quantity, rate and amount, the
 	totals and each taxes row (ROW_FIGURES, ROW_RATES, HEADER_FIGURES, the
@@ -702,6 +710,9 @@ def refuse_unlike_original(doc, original, pairs):
 	moved = [_label(doc, f) for f in _header_place(doc) if _differs(f, doc.get(f), original.get(f))]
 	if moved:
 		unlike.append(_("the document is not where {0} was posted ({1})").format(original.name, ", ".join(moved)))
+	if doc.meta.has_field(MOVES_STOCK) and cint(doc.get(MOVES_STOCK)) != cint(original.get(MOVES_STOCK)):
+		unlike.append(_("the document does not move stock as {0} did ({1})").format(original.name,
+			_label(doc, MOVES_STOCK)))
 	if whole:
 		moved = [_label(doc, f) for f in HEADER_FIGURES if doc.meta.has_field(f)
 			and _figure_differs(doc, f, doc.get(f), sign * flt(original.get(f)))]
