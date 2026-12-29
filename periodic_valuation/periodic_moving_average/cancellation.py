@@ -369,6 +369,21 @@ ROW_PLACE = ("item_code", "uom", "conversion_factor", "s_warehouse", "t_warehous
 # and fills an empty row warehouse from the set warehouses
 HEADER_PLACE = ("project", "cost_center", "set_warehouse", "set_from_warehouse", "set_target_warehouse",
 	"rejected_warehouse", "supplier_warehouse", "from_warehouse", "to_warehouse")
+# A document taken back whole (DR-81: every doctype but a Stock Entry) is its
+# original's mirror at its figures too, on every row - a row without an item
+# and a service row included - and in its totals and its taxes: a credit note
+# made by core's return maker, its rates halved and the pair set, would
+# otherwise post -30.00 as "the Cancellation" of a 60.00 invoice. Quantities
+# and amounts carry the return's sign (RETURN_MIRRORED: the opposite of the
+# original's); rates the same sign.
+ROW_FIGURES = ("qty", "stock_qty", "received_qty", "rejected_qty", "amount", "base_amount", "net_amount",
+	"base_net_amount")
+ROW_RATES = ("rate", "base_rate", "net_rate", "base_net_rate")
+HEADER_FIGURES = ("total", "base_total", "net_total", "base_net_total", "discount_amount", "base_discount_amount",
+	"total_taxes_and_charges", "base_total_taxes_and_charges", "grand_total", "base_grand_total")
+TAX_PLACE = ("charge_type", "account_head", "cost_center", "rate", "row_id", "category", "add_deduct_tax",
+	"included_in_print_rate")
+TAX_FIGURES = ("tax_amount", "base_tax_amount")
 def _for_a_part(doctype):
 	"""How a part of each document is taken back instead (each phrase a
 	literal, for the translations)."""
@@ -582,11 +597,14 @@ def validate_cancellation_quantities(doc, method=None):
 	"""validate: what a Cancellation's rows may take back, refused at save,
 	before anything posts, for both methods.
 
-	- The document sits where its original was posted: its header, and each
-	  row - stock or not - where its original row sits (ROW_PLACE: item,
-	  unit, warehouses, account, cost centre, project, every accounting
-	  dimension; and the row's attribution as core posts it). Rows pair as
-	  `original_rows` pairs them: a return's by their link, a copy's by idx.
+	- The document is its original taken back as it was posted
+	  (`refuse_unlike_original`): its header, and each row - stock or not,
+	  with an item or without - where its original row sits (ROW_PLACE:
+	  item, unit, warehouses, account, cost centre, project, every
+	  accounting dimension; and the row's attribution as core posts it);
+	  and, for every document but a Stock Entry, each row's quantity, rate
+	  and amount, the totals and the taxes. Rows pair as `original_rows`
+	  pairs them: a return's by their link, a copy's by idx.
 	- A row takes back at most what of its original row is still unreversed
 	  (W11 F3: an issue of 4 whose Cancellation row was edited to 6 put 6
 	  back, 2 of them from nothing, and credited the issue's account 60 for a
@@ -608,7 +626,6 @@ def validate_cancellation_quantities(doc, method=None):
 		_refuse_not_a_mirror(doc)
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 	pairs = original_rows(doc, original)
-	_refuse_out_of_place(doc, original, pairs)
 	for row, theirs in pairs:
 		if theirs is not None and flt(theirs.get("rejected_qty")) and stock_qty(row):
 			frappe.throw(
@@ -638,6 +655,8 @@ def validate_cancellation_quantities(doc, method=None):
 			_refuse_more_than_left(doc, original, w, state)
 		if not part and flt(state.left - w.qty, 6) > 0:
 			_refuse_part(doc, original, w, state)
+	# after the quantity rule, whose words say how a part is taken back
+	refuse_unlike_original(doc, original, pairs)
 
 
 def _refuse_not_a_mirror(doc):
@@ -681,37 +700,77 @@ def _differs(fieldname, mine, its):
 	return (mine or None) != (its or None)
 
 
-def _refuse_out_of_place(doc, original, pairs):
-	"""A Cancellation takes its original back where that was posted: the
-	header where the original's sits and every row where its original row
-	sits (ROW_PLACE). Each field that moved is named by its label."""
+def refuse_unlike_original(doc, original, pairs):
+	"""A Cancellation takes its original back as it was posted: its header
+	where the original's sits, every row where its original row sits
+	(ROW_PLACE, and the row's attribution as core posts it), and - for a
+	document taken back whole - every row's quantity, rate and amount, the
+	totals and each taxes row (ROW_FIGURES, ROW_RATES, HEADER_FIGURES, the
+	TAX_ fields), the return's sign aside. One refusal names every field that
+	differs, by its label."""
 	from qcs_platform.ledger import attribution as attr
 
+	whole = doc.doctype not in PARTIAL_DOCTYPES
+	sign = -1 if doc.doctype in RETURN_MIRRORED else 1
+	unlike = []
 	moved = [_label(doc, f) for f in _header_place(doc) if _differs(f, doc.get(f), original.get(f))]
 	if moved:
-		frappe.throw(
-			_("This Cancellation is not where {0} was posted ({1}). A Cancellation takes its document back where it "
-				"was posted: make it with Create Cancellation on {0}, and change only its posting date.").format(
-				original.name, ", ".join(dict.fromkeys(moved))),
-			title=_("Not the Original's Place"),
-		)
+		unlike.append(_("the document is not where {0} was posted ({1})").format(original.name, ", ".join(moved)))
+	if whole:
+		moved = [_label(doc, f) for f in HEADER_FIGURES if doc.meta.has_field(f)
+			and _figure_differs(doc, f, doc.get(f), sign * flt(original.get(f)))]
+		if moved:
+			unlike.append(_("the document's figures are not {0}'s ({1})").format(original.name, ", ".join(moved)))
+		if doc.meta.has_field("taxes"):
+			unlike += _taxes_unlike(doc, original, sign)
 	for row, theirs in pairs:
 		if theirs is None:
-			frappe.throw(
-				_("Row {0} of this Cancellation is no row of {1}. A Cancellation takes back the original's rows as "
-					"they are, each in its own place.").format(row.idx, original.name),
-				title=_("Not the Original's Row"),
-			)
+			unlike.append(_("row {0} is no row of {1}").format(row.idx, original.name))
+			continue
 		moved = [_label(row, f) for f in _row_place(row) if _differs(f, row.get(f), theirs.get(f))]
 		mine, its = attr.row_attribution(doc, row), attr.row_attribution(original, theirs)
 		moved += [_label(row, f) for f in attr.attribution_fields() if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
+		if whole:
+			moved += [_label(row, f) for f in ROW_FIGURES if row.meta.has_field(f)
+				and _figure_differs(row, f, row.get(f), sign * flt(theirs.get(f)))]
+			moved += [_label(row, f) for f in ROW_RATES if row.meta.has_field(f)
+				and _figure_differs(row, f, row.get(f), theirs.get(f))]
 		if moved:
-			frappe.throw(
-				_("Row {0} of this Cancellation is not row {1} of {2} ({3}). A Cancellation takes back the "
-					"original's rows as they are, each in its own place: only the quantity of a Stock Entry's row "
-					"may be less.").format(row.idx, theirs.idx, original.name, ", ".join(dict.fromkeys(moved))),
-				title=_("Not the Original's Row"),
-			)
+			unlike.append(_("row {0} is not row {1} of {2} ({3})").format(row.idx, theirs.idx, original.name,
+				", ".join(dict.fromkeys(moved))))
+	if unlike:
+		frappe.throw(
+			_("This Cancellation is not {0} taken back as it was posted: {1}. A Cancellation takes its document back "
+				"whole, each row in its own place and at its own quantity, rate and amount; only a Stock Entry's row "
+				"may take back less. Make it with Create Cancellation on {0} and change only its posting date.").format(
+				original.name, "; ".join(unlike)),
+			title=_("Not the Original's Mirror"),
+		)
+
+
+def _taxes_unlike(doc, original, sign):
+	from qcs_platform.ledger import attribution as attr
+
+	mine, theirs = doc.get("taxes") or [], original.get("taxes") or []
+	table = _(doc.meta.get_label("taxes"))
+	if len(mine) != len(theirs):
+		return [_("{0} has {1} rows where {2} has {3}").format(table, len(mine), original.name, len(theirs))]
+	out = []
+	for row, their in zip(mine, theirs):
+		place = [f for f in (*TAX_PLACE, *attr.dimension_fields(row.doctype)) if row.meta.has_field(f)]
+		moved = [_label(row, f) for f in place if _differs(f, row.get(f), their.get(f))]
+		moved += [_label(row, f) for f in TAX_FIGURES if row.meta.has_field(f)
+			and _figure_differs(row, f, row.get(f), sign * flt(their.get(f)))]
+		if moved:
+			out.append(_("{0} row {1} is not row {2} of {3} ({4})").format(table, row.idx, their.idx, original.name,
+				", ".join(moved)))
+	return out
+
+
+def _figure_differs(doc, fieldname, mine, its):
+	places = doc.precision(fieldname) if doc.meta.get_field(fieldname) else None
+	places = 6 if places in (None, "") else int(places)
+	return flt(mine, places) != flt(its, places)
 
 
 def place_as_original(cancellation, original):

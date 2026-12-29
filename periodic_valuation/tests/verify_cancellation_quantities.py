@@ -277,6 +277,7 @@ def _moving_average():
 	_case(_map_not_a_mirror, env)
 	_case(_holds_what_project_accounting_keeps, env)
 	_case(_rows_in_place, env)
+	_case(_figures_mirror, env)
 	_case(_subcontracting_rows_in_place, env)
 
 
@@ -1324,6 +1325,62 @@ def _rows_in_place(env):
 				filters={"voucher_no": c.name, "is_cancelled": 0}, fields=["warehouse", "actual_qty"])]
 			check(f"{what}: ...its stock back through the warehouse it moved through", {w for w, _q in sle} == {env.wh},
 				sle)
+
+
+def _figures_mirror(env):
+	"""A document taken back whole is its original's mirror at its figures
+	too, on every row, an item-less row included: a credit note built by
+	core's return maker against an invoice of 60.00 on an item-less row, its
+	rate halved and the pair in the body, sent through frappe.client.insert
+	as submitted, was accepted and posted -30.00 as the invoice's
+	Cancellation (platform 6b06be7, c43e5bd). It is refused at save and
+	posts nothing; so is a debit note of an item-less purchase invoice
+	likewise, and a real draft given a charge row off the desk. The real
+	whole Cancellation from the maker posts and nets its invoice to
+	nothing."""
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+	from frappe.client import insert
+
+	r = _routing_env(env)
+
+	def invoice(doctype):
+		party = {"customer": "_SMK Customer"} if doctype == "Sales Invoice" else {"supplier": "_SMK Supplier"}
+		account = {"income_account": r.income} if doctype == "Sales Invoice" else {"expense_account": r.expense}
+		doc = frappe.get_doc({"doctype": doctype, "company": env.company, **party, "posting_date": nowdate(),
+			"set_posting_time": 1, "items": [{"item_name": "_CQ billing line", "description": "_CQ billing line",
+			"qty": 1, "rate": 60, "uom": "Nos", "conversion_factor": 1, "cost_center": r.main, **account, **r.row}]})
+		doc.insert(ignore_permissions=True)
+		doc.submit()
+		return doc
+
+	for doctype, note in (("Sales Invoice", "credit note"), ("Purchase Invoice", "debit note")):
+		inv = invoice(doctype)
+		check(f"{doctype}: the original is 60.00 on a row with no item", flt(inv.grand_total) == 60
+			and not inv.items[0].item_code, (inv.grand_total, inv.items[0].item_code))
+		forged = make_return_doc(doctype, inv.name)
+		for row in forged.items:
+			row.rate = flt(row.rate) / 2
+		forged.update({"is_cancellation": 1, "cancellation_against": inv.name, "docstatus": 1,
+			"posting_date": nowdate(), "set_posting_time": 1})
+		body = forged.as_dict()
+		ok, msg = _refused(lambda: insert(body), "taken back as it was posted", _label_of(inv.items[0].doctype, "rate"),
+			_label_of(inv.items[0].doctype, "amount"), _label_of(doctype, "grand_total"))
+		check(f"{doctype}: a {note} of it at half its rate, the pair in the body, sent submitted through "
+			"frappe.client.insert, is refused at save, naming the rate, the amount and the grand total", ok, msg)
+		check(f"{doctype}: ...and nothing is posted against it", not frappe.db.exists(doctype,
+			{"cancellation_against": inv.name}) and not frappe.db.exists("GL Entry", {"against_voucher": inv.name,
+			"voucher_no": ("!=", inv.name), "is_cancelled": 0}))
+
+		def charge(c):
+			c.append("taxes", {"charge_type": "Actual", "account_head": r.expense, "description": "_CQ charge",
+				"tax_amount": -5, "cost_center": r.main, **({"category": "Total", "add_deduct_tax": "Add"}
+					if doctype == "Purchase Invoice" else {})})
+		_moved(f"{doctype}: a real draft given a charge row off the desk", inv, charge, "taken back as it was posted",
+			"rows where")
+		c = _save_submit(_make(doctype, inv.name))
+		check(f"{doctype}: the real whole Cancellation from the maker posts -60.00 and nets the invoice to nothing",
+			flt(c.grand_total) == -60 and _net_by_centre(inv.name, c.name) == {}, (c.grand_total,
+				_net_by_centre(inv.name, c.name)))
 
 
 def _subcontracting_rows_in_place(env):
