@@ -32,7 +32,7 @@ recalculates on each validate, and doc_events run after the controller method.
 import frappe
 from frappe.utils import flt
 
-from qcs_platform.core.reversal import is_mirror
+from qcs_platform.core.reversal import is_cancellation
 
 
 def restore_original_rates(doc, method=None):
@@ -41,11 +41,11 @@ def restore_original_rates(doc, method=None):
 		# Receipt / Delivery Note carry the transacted price, which copy_doc
 		# already preserves.
 		return
-	# A validate row may run before the platform's save guard (frappe runs a
-	# doctype's own rows before the "*" rows, document.py `hook`), so the pair
-	# is tested here: only a mirror takes its original's rates. A mirror's
-	# original exists and is submitted.
-	if not is_mirror(doc):
+	# A validate row: the platform's pair guard, a "*" before_validate row,
+	# has refused any document carrying the pair that is no mirror (frappe
+	# runs the whole before_validate event before validate), so the pair is
+	# a mirror's and its original exists and is submitted.
+	if not is_cancellation(doc):
 		return
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 

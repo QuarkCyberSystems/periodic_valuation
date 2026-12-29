@@ -274,6 +274,7 @@ def _moving_average():
 	_case(_map_receipt, env)
 	_case(_map_invoices, env)
 	_case(_requires_costs_feature, env)
+	_case(_requires_pair_guard_and_current_hooks, env)
 	_case(_map_costs_in_parts, env)
 	_case(_map_costs_stay_repack, env)
 	_case(_map_costs_stay_manufacture, env)
@@ -682,6 +683,63 @@ def _requires_costs_feature(env):
 		"cancelled_costs_in_parts" in REQUIRES and not bad, (REQUIRES, bad))
 
 
+def _requires_pair_guard_and_current_hooks(env):
+	"""The registration requires the platform's pair guard and its hook
+	check (a platform without them is refused at migrate), both healthy
+	here. The guard is served as a "*" before_validate row on all eight
+	doctypes this app reverses by document, and this app serves no
+	before_insert or before_validate row of its own there (nor does the
+	Item Cost Adjustment controller define one): every reader of the pair in
+	this app runs at validate or later, after the guard, and reads
+	is_cancellation. With the hook cache older than the code - this app's
+	validate rows not served - a posting of a periodic-valuation item is
+	refused, saying to clear the cache (round-4 review R4-S1)."""
+	from qcs_platform import core_patches
+	from qcs_platform.core.reversal import GUARD
+
+	from periodic_valuation import hooks as own
+	from periodic_valuation.periodic_valuation.doctype.item_cost_adjustment.item_cost_adjustment import ItemCostAdjustment
+	from periodic_valuation.platform import GOVERNED, NOT_REVERSIBLE, REQUIRES
+
+	names = ["cancellation_pair_guard", "hooks_current"]
+	bad = core_patches.unhealthy_capabilities(names)
+	check("the registration requires cancellation_pair_guard and hooks_current, healthy on this site",
+		all(n in REQUIRES for n in names) and not bad, (REQUIRES, bad))
+	served = frappe.get_doc_hooks()
+	reversed_here = [dt for dt in GOVERNED if dt not in NOT_REVERSIBLE]
+	check("the pair guard is a \"*\" before_validate row, run before every validate row of every doctype",
+		GUARD in served.get("*", {}).get("before_validate", []), served.get("*", {}).get("before_validate"))
+	early = {dt: [ev for ev in ("before_insert", "before_validate") if ev in (own.doc_events.get(dt) or {})]
+		for dt in reversed_here}
+	check("this app declares no before_insert or before_validate row on the doctypes it reverses by document",
+		not any(early.values()), early)
+	check("the Item Cost Adjustment controller defines no before_insert or before_validate",
+		not any(hasattr(ItemCostAdjustment, m) and m in ItemCostAdjustment.__dict__ for m in ("before_insert", "before_validate")))
+
+	real_get_hooks = frappe.get_hooks
+
+	def stale(hook=None, *args, **kwargs):
+		got = real_get_hooks(hook, *args, **kwargs)
+		if hook != "doc_events":
+			return got
+		served = {k: dict(v) for k, v in got.items()}
+		served["Purchase Receipt"] = {ev: [h for h in ([rows] if isinstance(rows, str) else rows)
+			if not h.startswith("periodic_valuation.")] for ev, rows in served.get("Purchase Receipt", {}).items()}
+		return served
+
+	it = env.item("_CQ-MAP-HOOKS")
+	frappe.get_hooks = stale
+	try:
+		missing = core_patches.unhealthy_capabilities(["hooks_current"])
+		ok, msg = _refused(lambda: _map_pr(env, it, 2, 10), "clear-cache")
+	finally:
+		frappe.get_hooks = real_get_hooks
+	check("with this app's receipt rows not served, hooks_current reads unhealthy and names the rows",
+		bool(missing) and "validate_cancellation_quantities" in str(missing), missing)
+	check("...and a receipt of a periodic-valuation item is refused, saying to clear the cache", ok, msg)
+	check("...and with the rows served again it posts", bool(_map_pr(env, it, 2, 10).name))
+
+
 def _map_costs_in_parts(env):
 	_costs_in_parts("MAP costs in parts", env.company, env.wh,
 		lambda: (env.item("_CQ-MAP-COST-A"), env.item("_CQ-MAP-COST-B")))
@@ -1078,8 +1136,10 @@ def _map_kernel_refuses(env):
 
 def _map_not_a_mirror(env):
 	"""R3-S3: a document carrying the reversal pair that is not its
-	original's Cancellation is refused at save (the platform's is_mirror),
-	before the kernel would post the original's mirror: a new receipt of +3
+	original's Cancellation is refused at save - by the platform's pair
+	guard since feature cancellation_pair_guard, in the words this app used
+	to refuse it in - before the kernel would post the original's mirror: a
+	new receipt of +3
 	naming a receipt of 3 (it would have put stock -3 on a document saying 3
 	received), a new issue naming an issue, and an issue marked a
 	Cancellation that names nothing."""
@@ -1498,6 +1558,10 @@ def _landed_cost_copy(env):
 	frappe.db.savepoint("cq_real")
 	check("landed cost: its real Cancellation saves", bool(_make("Landed Cost Voucher", lcv.name).name))
 	frappe.db.rollback(save_point="cq_real")
+	half = frappe.copy_doc(lcv)
+	half.is_cancellation = 1
+	ok, msg = _refused(lambda: half.insert(ignore_permissions=True), "does not say both")
+	check("landed cost: a voucher marked a Cancellation that names nothing is refused at save", ok, msg)
 
 	def charge(c):
 		c.taxes[0].amount = 20

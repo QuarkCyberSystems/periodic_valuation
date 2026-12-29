@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, nowdate
 
-from qcs_platform.core.reversal import RETURN_MIRRORED, is_cancellation, is_mirror, reversed_ones
+from qcs_platform.core.reversal import RETURN_MIRRORED, is_cancellation, reversed_ones
 
 # RETURN_MIRRORED, the platform's one list: the doctypes whose Cancellation is
 # built as the native return (negative quantities and totals, STD-014) and
@@ -298,10 +298,9 @@ def validate_cancellation_date(doc, method=None):
 	cannot be taken back before it arrived, nor put back before it left
 	(client ticket STD-014, 08/10/2026: a 20-09 cancellation of a 02-10
 	receipt was accepted). Its own posting date is the date the reversal
-	posts on. A validate row, which may run before the platform's save
-	guard: a document that only carries the pair is no Cancellation and is
-	refused as one (`is_mirror`), not measured against what it names."""
-	if not is_mirror(doc):
+	posts on. A validate row, after the platform's pair guard: a document
+	carrying the pair is a mirror (`is_cancellation`)."""
+	if not is_cancellation(doc):
 		return
 	from frappe.utils import get_datetime
 
@@ -613,17 +612,15 @@ def validate_cancellation_quantities(doc, method=None):
 	  each row of the original, all that is left of it.
 	- A row received with a rejected quantity is not taken back (it posted
 	  two events of one row; D-125's open item): it is returned instead.
-	- A document carrying the pair is its original's Cancellation, as the
-	  platform reads it (`qcs_platform.core.reversal.is_mirror`): a
-	  receipt, delivery or invoice is core's return of its original. A new
-	  receipt of +3 that names a receipt of 3 is not, and would post that
-	  receipt's mirror (stock -3 for a document saying 3 received). Nor is
-	  a document with one of the pair: the kernels read `is_cancellation`
-	  alone."""
-	if doc.doctype not in QUANTITY_DOCTYPES or not (doc.get("is_cancellation") or doc.get("cancellation_against")):
+	A validate row, after the platform's pair guard (the "*" before_validate
+	row `refuse_not_a_mirror`, feature cancellation_pair_guard): a document
+	carrying the pair, or half of it, that is not its original's
+	Cancellation - a new receipt of +3 naming a receipt of 3, which would
+	post that receipt's mirror - has been refused there, in the words this
+	module used to refuse it in; so a document carrying the pair here is a
+	mirror (`is_cancellation`)."""
+	if doc.doctype not in QUANTITY_DOCTYPES or not is_cancellation(doc):
 		return
-	if not is_mirror(doc):
-		_refuse_not_a_mirror(doc)
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 	pairs = original_rows(doc, original)
 	for row, theirs in pairs:
@@ -657,27 +654,6 @@ def validate_cancellation_quantities(doc, method=None):
 			_refuse_part(doc, original, w, state)
 	# after the quantity rule, whose words say how a part is taken back
 	refuse_unlike_original(doc, original, pairs)
-
-
-def _refuse_not_a_mirror(doc):
-	against = doc.get("cancellation_against")
-	if not against or not doc.get("is_cancellation"):
-		frappe.throw(
-			_("This {0} is marked as a Cancellation but does not say both that it is one and which document it "
-				"cancels: a Cancellation is made with Create Cancellation on the document it takes back.").format(
-				_(doc.doctype)),
-			title=_("Not a Cancellation"),
-		)
-	if doc.doctype in RETURN_MIRRORED:
-		why = _("the Cancellation of a {0} is its return, made with Create Cancellation on {1}").format(
-			_(doc.doctype), against)
-	else:
-		why = _("a Cancellation is made with Create Cancellation on {0}, a submitted {1}").format(against, _(doc.doctype))
-	frappe.throw(
-		_("This {0} names {1} as the document it cancels, but it is not {1}'s Cancellation: {2}.").format(
-			_(doc.doctype), against, why),
-		title=_("Not a Cancellation"),
-	)
 
 
 def _row_place(row):
@@ -814,13 +790,11 @@ NUMBERS = ("Currency", "Float", "Int", "Percent")
 def validate_cancellation_copy(doc, method=None):
 	"""validate of a Landed Cost Voucher (doc_events) and of an Item Cost
 	Adjustment (its controller): a Cancellation of either is its original's
-	exact copy (COPY_FIELDS), refused at save where any of it differs; a
-	document carrying the pair, or half of it, that is no mirror is refused
-	as no Cancellation."""
-	if doc.doctype not in COPY_FIELDS or not (doc.get("is_cancellation") or doc.get("cancellation_against")):
+	exact copy (COPY_FIELDS), refused at save where any of it differs. Both
+	run after the platform's pair guard (a "*" before_validate row): a
+	document carrying the pair here is a mirror."""
+	if doc.doctype not in COPY_FIELDS or not is_cancellation(doc):
 		return
-	if not is_mirror(doc):
-		_refuse_not_a_mirror(doc)
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 	from qcs_platform.ledger import attribution as attr
 
