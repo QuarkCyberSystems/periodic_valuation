@@ -103,6 +103,7 @@ def _make_cancellation(doctype, name, check_permission=True):
 		from erpnext.controllers.sales_and_purchase_return import make_return_doc
 
 		cancellation = make_return_doc(doctype, name)
+		place_as_original(cancellation, original)
 	else:
 		cancellation = frappe.copy_doc(original)
 	cancellation.is_cancellation = 1
@@ -349,12 +350,25 @@ ROW_LINKS = ("purchase_receipt_item", "dn_detail", "delivery_note_item", "purcha
 # the quantity fields a further Cancellation's row is cut down by, each kept
 # in proportion
 QTY_FIELDS = ("qty", "transfer_qty", "stock_qty", "received_qty", "received_stock_qty", "rejected_qty")
-# what makes a Stock Entry Cancellation's row the original's row in its place
-# (with the row's cost centre, project and dimensions): the platform's
-# Additional Costs share and project_accounting's reversal lines read the
-# original's row at the same idx (core/stock/cancelled_costs.py, settlement/
-# reversals.py `_row_map`), so the row there must be this row
-SAME_ROW = ("item_code", "s_warehouse", "t_warehouse", "uom", "conversion_factor", "expense_account")
+# What puts a Cancellation's row where its original row sits, on all six
+# quantity doctypes and on every row, stock or not: the item and its unit, its
+# warehouses, its account, its cost centre and project, and every accounting
+# dimension the row carries (`_row_place`; project_accounting's project and WBS
+# are two). Each is compared as the row holds it, and the row's attribution as
+# core posts it besides (the row's value, else the header's, else the
+# company's cost centre). A row off its original's place would post the
+# reversal there and leave the pair apart: an invoice's -100.00 on one cost
+# centre and its +100.00 on another, a receipt's 3 taken out of a warehouse
+# they never entered. The platform's Additional Costs share and
+# project_accounting's reversal lines and routing read the original's row by
+# its idx, so the row there must be this row.
+ROW_PLACE = ("item_code", "uom", "conversion_factor", "s_warehouse", "t_warehouse", "warehouse", "from_warehouse",
+	"target_warehouse", "rejected_warehouse", "expense_account", "income_account", "cost_center", "project")
+# ...and the header's fields a row takes its routing from: core posts a row's
+# project, cost centre and dimensions from the header where the row has none,
+# and fills an empty row warehouse from the set warehouses
+HEADER_PLACE = ("project", "cost_center", "set_warehouse", "set_from_warehouse", "set_target_warehouse",
+	"rejected_warehouse", "supplier_warehouse", "from_warehouse", "to_warehouse")
 def _for_a_part(doctype):
 	"""How a part of each document is taken back instead (each phrase a
 	literal, for the translations)."""
@@ -490,9 +504,11 @@ def original_rows(cancellation, original=None):
 	the return's own rows do. A copy (a Stock Entry's Cancellation) has no
 	link: its row is the original's row at the same idx - the rule the
 	platform's Additional Costs share and project_accounting's reversal lines
-	read by - and the quantity check refuses a row that is not that row."""
+	read by - and the quantity check refuses a row that is not that row.
+	Every row pairs, one without an item too (an invoice's service line typed
+	without one): where it sits is held as well."""
 	original = original or frappe.get_doc(cancellation.doctype, cancellation.cancellation_against)
-	theirs = [r for r in original.get("items") or [] if r.get("item_code")]
+	theirs = list(original.get("items") or [])
 	by_name = {r.name: r for r in theirs}
 	by_idx = {r.idx: r for r in theirs}
 	return [(row, _linked(row, by_name, theirs) or by_idx.get(row.idx)) for row in cancellation.get("items") or []]
@@ -566,8 +582,11 @@ def validate_cancellation_quantities(doc, method=None):
 	"""validate: what a Cancellation's rows may take back, refused at save,
 	before anything posts, for both methods.
 
-	- A Stock Entry's row is the original's row in its own place (`SAME_ROW`,
-	  the row's attribution): the other apps pair it by its idx.
+	- The document sits where its original was posted: its header, and each
+	  row - stock or not - where its original row sits (ROW_PLACE: item,
+	  unit, warehouses, account, cost centre, project, every accounting
+	  dimension; and the row's attribution as core posts it). Rows pair as
+	  `original_rows` pairs them: a return's by their link, a copy's by idx.
 	- A row takes back at most what of its original row is still unreversed
 	  (W11 F3: an issue of 4 whose Cancellation row was edited to 6 put 6
 	  back, 2 of them from nothing, and credited the issue's account 60 for a
@@ -589,8 +608,7 @@ def validate_cancellation_quantities(doc, method=None):
 		_refuse_not_a_mirror(doc)
 	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 	pairs = original_rows(doc, original)
-	if doc.doctype == "Stock Entry":
-		_refuse_rows_out_of_place(doc, original, pairs)
+	_refuse_out_of_place(doc, original, pairs)
 	for row, theirs in pairs:
 		if theirs is not None and flt(theirs.get("rejected_qty")) and stock_qty(row):
 			frappe.throw(
@@ -643,25 +661,72 @@ def _refuse_not_a_mirror(doc):
 	)
 
 
-def _refuse_rows_out_of_place(doc, original, pairs):
+def _row_place(row):
+	"""The fields of `row` that place it (ROW_PLACE and the accounting
+	dimensions its doctype carries)."""
 	from qcs_platform.ledger import attribution as attr
 
+	return [f for f in (*ROW_PLACE, *attr.dimension_fields(row.doctype)) if row.meta.has_field(f)]
+
+
+def _header_place(doc):
+	from qcs_platform.ledger import attribution as attr
+
+	return [f for f in (*HEADER_PLACE, *attr.dimension_fields(doc.doctype)) if doc.meta.has_field(f)]
+
+
+def _differs(fieldname, mine, its):
+	if fieldname == "conversion_factor":
+		return flt(mine) != flt(its)
+	return (mine or None) != (its or None)
+
+
+def _refuse_out_of_place(doc, original, pairs):
+	"""A Cancellation takes its original back where that was posted: the
+	header where the original's sits and every row where its original row
+	sits (ROW_PLACE). Each field that moved is named by its label."""
+	from qcs_platform.ledger import attribution as attr
+
+	moved = [_label(doc, f) for f in _header_place(doc) if _differs(f, doc.get(f), original.get(f))]
+	if moved:
+		frappe.throw(
+			_("This Cancellation is not where {0} was posted ({1}). A Cancellation takes its document back where it "
+				"was posted: make it with Create Cancellation on {0}, and change only its posting date.").format(
+				original.name, ", ".join(dict.fromkeys(moved))),
+			title=_("Not the Original's Place"),
+		)
 	for row, theirs in pairs:
-		differs = [] if theirs is not None else [_("no row {0}").format(row.idx)]
-		if theirs is not None:
-			differs = [_label(row, f) for f in SAME_ROW if row.meta.has_field(f)
-				and (row.get(f) or None) != (theirs.get(f) or None)
-				and not (f == "conversion_factor" and flt(row.get(f)) == flt(theirs.get(f)))]
-			mine, its = attr.row_attribution(doc, row), attr.row_attribution(original, theirs)
-			differs += [_label(row, f) for f in attr.attribution_fields()
-				if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
-		if differs:
+		if theirs is None:
 			frappe.throw(
-				_("Row {0} of this Cancellation is not row {0} of {1} ({2}). A Cancellation takes back the "
-					"original's rows as they are, each in its own place: only the quantity of a Stock Entry's row "
-					"may be less.").format(row.idx, original.name, ", ".join(differs)),
+				_("Row {0} of this Cancellation is no row of {1}. A Cancellation takes back the original's rows as "
+					"they are, each in its own place.").format(row.idx, original.name),
 				title=_("Not the Original's Row"),
 			)
+		moved = [_label(row, f) for f in _row_place(row) if _differs(f, row.get(f), theirs.get(f))]
+		mine, its = attr.row_attribution(doc, row), attr.row_attribution(original, theirs)
+		moved += [_label(row, f) for f in attr.attribution_fields() if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
+		if moved:
+			frappe.throw(
+				_("Row {0} of this Cancellation is not row {1} of {2} ({3}). A Cancellation takes back the "
+					"original's rows as they are, each in its own place: only the quantity of a Stock Entry's row "
+					"may be less.").format(row.idx, theirs.idx, original.name, ", ".join(dict.fromkeys(moved))),
+				title=_("Not the Original's Row"),
+			)
+
+
+def place_as_original(cancellation, original):
+	"""Put a Cancellation built as core's return back where its original was
+	posted: core's return maker leaves the header's set warehouse empty (a
+	delivery's at the company's return warehouse), puts a returned delivery
+	or sales row into that return warehouse, and does not copy a delivery
+	row's cost centre (no_copy). A Cancellation is its original's mirror,
+	so each place field of the header and of every row is the original's."""
+	for f in _header_place(cancellation):
+		cancellation.set(f, original.get(f))
+	for row, theirs in original_rows(cancellation, original):
+		if theirs is not None:
+			for f in _row_place(row):
+				row.set(f, theirs.get(f))
 
 
 def _label(row, fieldname):

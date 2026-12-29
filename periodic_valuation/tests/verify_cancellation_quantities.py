@@ -30,6 +30,17 @@ S-3 every other document is taken back whole or refused at save, in words
     A Stock Entry's row is the
     original's row in its own place (the platform and project_accounting read
     it by idx); renumbered into another's place it is refused.
+R4-S3 every Cancellation sits where its original was posted, on all six
+    doctypes, every row, stock or not: a real Cancellation draft of a
+    receipt, a delivery, a sales or purchase invoice (update stock, and a
+    service invoice) or a subcontracting receipt posted before its project
+    enforced, with a row's cost centre, warehouse or project (C3: to a
+    project that does not enforce) or the header's cost centre, project or
+    supplier warehouse changed through the API, is refused at save and at
+    submit and posts nothing; the real one keeps every row where its
+    original row sits (project_accounting keeps each) and nets its original
+    to nothing on every account and cost centre. The fields held include
+    every field project_accounting keeps a Cancellation's row by.
 F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
     of an issue of 4 in the issue's month, in a later month (settled and not),
     a second takes the last 1, a third is refused; with part of an issue back
@@ -58,10 +69,10 @@ F2  DR-74 recovers at the issue's unrounded cost (handoff A46): 1,155 / 9 =
 A whole Cancellation posts what it always posted (its figures are checked
 here; the existing cancellation suites hold the rest).
 
-Not here: a Subcontracting Receipt. Its validate row is the same check, but
-the kernels refuse a Subcontracting Receipt of a periodic-valuation item for
+A Subcontracting Receipt is here at save only, of an item core values: the
+kernels refuse a Subcontracting Receipt of a periodic-valuation item for
 both methods ("not supported in this release"), so no such Cancellation can
-post, and this bench has no subcontracting fixture.
+post.
 
 Every case rolls back to its own savepoint; run on a throwaway site.
 """
@@ -264,6 +275,9 @@ def _moving_average():
 	_case(_map_core_row, env)
 	_case(_map_kernel_refuses, env)
 	_case(_map_not_a_mirror, env)
+	_case(_holds_what_project_accounting_keeps, env)
+	_case(_rows_in_place, env)
+	_case(_subcontracting_rows_in_place, env)
 
 
 def _map_pr(env, item, qty, rate):
@@ -1080,6 +1094,318 @@ def _map_not_a_mirror(env):
 	real.insert(ignore_permissions=True)
 	check("not a mirror: the issue's own Cancellation saves", bool(real.name))
 	check("not a mirror: nothing posted by the refused ones, the Bin at 2", _bin(it, env.wh) == 2, _bin(it, env.wh))
+
+
+# ------------------------------------------ where the original was posted
+# R4-S3 of the round-4 review: a real Cancellation draft of a receipt, a
+# delivery or an invoice with one routing field of a row changed through the
+# API was put on the project's routing and posted there (a service invoice
+# ending -100.00 on the project's cost centre and +100.00 on Main; a receipt's
+# 3 taken out of the project warehouse, where they never were). Its rows must
+# sit where their original rows sit, on all six doctypes, every row, stock or
+# not; the header too. A Landed Cost Voucher's or an Item Cost Adjustment's
+# Cancellation is its original's exact copy.
+def _pa():
+	return "project_accounting" in frappe.get_installed_apps()
+
+
+def _label_of(doctype, fieldname):
+	return frappe.get_meta(doctype).get_label(fieldname)
+
+
+def _routing_env(env):
+	"""A second cost centre and warehouse, a service item; with
+	project_accounting, a project that does not enforce while the originals
+	post and does after (`_enforce`), and one that never enforces (C3)."""
+	abbr = frappe.get_cached_value("Company", env.company, "abbr")
+	root = frappe.db.get_value("Cost Center", {"company": env.company, "is_group": 1}, "name")
+
+	def centre(name):
+		return frappe.db.get_value("Cost Center", f"{name} - {abbr}") or frappe.get_doc({"doctype": "Cost Center",
+			"cost_center_name": name, "company": env.company, "parent_cost_center": root}).insert(
+			ignore_permissions=True).name
+
+	def store(name):
+		return _warehouse(env, name)
+
+	r = frappe._dict(main=frappe.get_cached_value("Company", env.company, "cost_center"), other=centre("_CQ Other CC"),
+		wh2=store("_CQ Stores 2"), service="_CQ-SERVICE",
+		expense=frappe.get_cached_value("Company", env.company, "default_expense_account"),
+		income=frappe.get_cached_value("Company", env.company, "default_income_account"))
+	if not frappe.db.exists("Item", r.service):
+		frappe.get_doc({"doctype": "Item", "item_code": r.service, "item_name": r.service, "is_stock_item": 0,
+			"item_group": frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0],
+			"stock_uom": "Nos"}).insert(ignore_permissions=True)
+	r.row = {}
+	if _pa():
+		r.project_cc, r.project_wh = centre("_CQ Project CC"), store("_CQ Project WH")
+		n = frappe.db.count("Project Accounting", {"project_name": ("like", "_CQ-ROUTE-%")})
+
+		def project(**more):
+			return frappe.get_doc({"doctype": "Project Accounting", "project_name": f"_CQ-ROUTE-{n + 1 + len(more):03d}",
+				"company": env.company, "project_type": "Capex", "use_wbs": 0, "main_project_cost_center": r.project_cc,
+				"project_warehouse": r.project_wh, **more}).insert(ignore_permissions=True).submit().name
+
+		r.project = project()
+		r.free = project(remarks="never enforces")
+		r.row = {"project_accounting": r.project}
+	return r
+
+
+def _warehouse(env, name):
+	"""A warehouse of the company, made if missing. Core caches the warehouses'
+	accounts for the process (frappe.flags.warehouse_account_map): a new one
+	clears it, or a posting into it reads as one with no account."""
+	abbr = frappe.get_cached_value("Company", env.company, "abbr")
+	have = frappe.db.get_value("Warehouse", f"{name} - {abbr}")
+	if have:
+		return have
+	frappe.flags.pop("warehouse_account_map", None)
+	return frappe.get_doc({"doctype": "Warehouse", "warehouse_name": name, "company": env.company}).insert(
+		ignore_permissions=True).name
+
+
+def _enforce(r):
+	"""The project begins to enforce its cost centre and warehouse, after its
+	first postings (its fields are fixed once submitted)."""
+	if not _pa():
+		return
+	frappe.db.set_value("Project Accounting", r.project, {"enforce_project_cost_center": 1,
+		"enforce_project_warehouse": 1}, update_modified=False)
+	frappe.clear_document_cache("Project Accounting", r.project)
+
+
+def _kept_by_project_accounting(doc):
+	"""How many of `doc`'s rows project_accounting leaves where they are (None
+	without it)."""
+	if not _pa():
+		return None
+	from project_accounting.settlement.policy import kept_rows
+
+	return len(kept_rows(doc))
+
+
+def _net_by_centre(*names):
+	out = {}
+	for g in frappe.get_all("GL Entry", filters={"voucher_no": ("in", names), "is_cancelled": 0},
+			fields=["account", "cost_center", "debit", "credit"]):
+		key = (g.account, g.cost_center)
+		out[key] = flt(out.get(key, 0) + flt(g.debit) - flt(g.credit), 2)
+	return {k: v for k, v in out.items() if v}
+
+
+def _moved(label, original, edit, *texts):
+	"""A real Cancellation draft of `original` with `edit` made through the
+	API is refused at save and at submit (frappe.client.submit), naming
+	`texts`; nothing posts."""
+	frappe.db.savepoint("cq_moved")
+	try:
+		c = _make(original.doctype, original.name)
+		edit(c)
+		ok, msg = _refused(lambda: c.save(ignore_permissions=True), *texts)
+		check(f"{label}: refused at save, naming {', '.join(texts)}", ok, msg)
+		c = frappe.get_doc(original.doctype, c.name)
+		edit(c)
+		ok2, msg2 = _refused(lambda: c.submit(), *texts)
+		check(f"{label}: refused at submit too, nothing posted", ok2 and _posted(c.name) == 0
+			and frappe.db.get_value(original.doctype, c.name, "docstatus") == 0, msg2)
+	finally:
+		frappe.db.rollback(save_point="cq_moved")
+
+
+def _row_edit(**values):
+	def edit(c):
+		for k, v in values.items():
+			c.items[0].set(k, v)
+	return edit
+
+
+def _head_edit(**values):
+	def edit(c):
+		for k, v in values.items():
+			c.set(k, v)
+	return edit
+
+
+def _holds_what_project_accounting_keeps(env):
+	"""The fields a Cancellation's row and header are held to include every
+	routing field project_accounting keeps a Cancellation's row by
+	(settlement/policy.py ROUTING, HEADER_ROUTING), the WBS and the project
+	among them, on every doctype: a row this app accepts is one that app
+	keeps, and that app never keeps a row this app would let move."""
+	if not _pa():
+		print("SKIP without project_accounting: what it keeps")
+		return
+	from project_accounting.settlement.policy import HEADER_ROUTING, ROUTING
+
+	from periodic_valuation.periodic_moving_average import cancellation as canc
+
+	for parent in canc.QUANTITY_DOCTYPES:
+		child = frappe.get_meta(parent).get_field("items").options
+		row, head = frappe.get_doc({"doctype": child}), frappe.get_doc({"doctype": parent})
+		kept = {f for f in ROUTING if row.meta.has_field(f)}
+		head_kept = {f for f in HEADER_ROUTING if head.meta.has_field(f)}
+		check(f"{parent}: its rows are held to every field project_accounting keeps them by ({sorted(kept)})",
+			kept <= set(canc._row_place(row)), sorted(kept - set(canc._row_place(row))))
+		check(f"{parent}: its header is held to every field project_accounting keeps it by ({sorted(head_kept)})",
+			head_kept <= set(canc._header_place(head)), sorted(head_kept - set(canc._header_place(head))))
+
+
+def _rows_in_place(env):
+	"""R4-S3 on Purchase Receipt, Delivery Note, Sales and Purchase Invoice
+	(update stock, and a service invoice of no stock): the originals posted
+	on Main and the stores, a project that enforces since (with
+	project_accounting). Each real Cancellation saves with every row where
+	its original row sits (and project_accounting keeps each); one routing
+	field changed off the desk - a row's cost centre, warehouse, project
+	(C3: to one that does not enforce), the header's cost centre or project -
+	is refused at save and at submit and posts nothing; the real one then
+	posts where its original was posted, netting it to nothing on every
+	account and cost centre."""
+	r = _routing_env(env)
+	it = env.item("_CQ-MAP-ROUTE")
+	_map_pr(env, it, 40, 10)
+	row = {"cost_center": r.main, **r.row}
+	party = {"Purchase Receipt": {"supplier": "_SMK Supplier"}, "Purchase Invoice": {"supplier": "_SMK Supplier"},
+		"Delivery Note": {"customer": "_SMK Customer"}, "Sales Invoice": {"customer": "_SMK Customer"}}
+
+	def post(doctype, stock=True, **more):
+		account = {} if stock else ({"expense_account": r.expense} if doctype == "Purchase Invoice"
+			else {"income_account": r.income})
+		line = {"item_code": it, "qty": 3, "rate": 10, "warehouse": env.wh} if stock else {
+			"item_code": r.service, "qty": 2, "rate": 50}
+		doc = frappe.get_doc({"doctype": doctype, "company": env.company, **party[doctype], "posting_date": nowdate(),
+			"set_posting_time": 1, **more, "items": [{**line, **account, **row}]})
+		doc.insert(ignore_permissions=True)
+		doc.submit()
+		return doc
+
+	originals = [("receipt", post("Purchase Receipt")), ("delivery", post("Delivery Note")),
+		("sales invoice", post("Sales Invoice", update_stock=1)), ("purchase invoice", post("Purchase Invoice", update_stock=1)),
+		("service purchase invoice", post("Purchase Invoice", stock=False)),
+		("service sales invoice", post("Sales Invoice", stock=False))]
+	_enforce(r)
+	project = frappe.get_doc({"doctype": "Project", "project_name": "_CQ-ROUTE-PROJECT", "company": env.company}).insert(
+		ignore_permissions=True).name
+	for what, original in originals:
+		child = original.items[0].doctype
+		stock = bool(frappe.get_cached_value("Item", original.items[0].item_code, "is_stock_item"))
+		frappe.db.savepoint("cq_real")
+		real = _make(original.doctype, original.name)
+		mine = [(x.cost_center, x.get("warehouse"), x.get("project_accounting")) for x in real.items]
+		theirs = [(x.cost_center, x.get("warehouse"), x.get("project_accounting")) for x in original.items]
+		check(f"{what}: its real Cancellation saves, each row where its original row sits", mine == theirs, (mine, theirs))
+		kept = _kept_by_project_accounting(real)
+		check(f"{what}: project_accounting keeps every row of it", kept in (None, len(real.items)), kept)
+		frappe.db.rollback(save_point="cq_real")
+
+		cc = _label_of(child, "cost_center")
+		_moved(f"{what}: a row's cost centre changed off the desk", original, _row_edit(cost_center=r.other), cc)
+		if stock:
+			_moved(f"{what}: a row's warehouse changed off the desk", original, _row_edit(warehouse=r.wh2),
+				_label_of(child, "warehouse"))
+		_moved(f"{what}: a row's project changed off the desk", original, _row_edit(project=project),
+			_label_of(child, "project"))
+		if _pa():
+			_moved(f"{what}: C3, its project changed to one that does not enforce", original,
+				_row_edit(project_accounting=r.free), _label_of(child, "project_accounting"))
+		if frappe.get_meta(original.doctype).has_field("cost_center"):
+			_moved(f"{what}: the header's cost centre changed off the desk", original, _head_edit(cost_center=r.other),
+				"is not where", _label_of(original.doctype, "cost_center"))
+		_moved(f"{what}: the header's project changed off the desk", original, _head_edit(project=project),
+			"is not where", _label_of(original.doctype, "project"))
+
+		c = _save_submit(_make(original.doctype, original.name))
+		check(f"{what}: the real Cancellation posts where it was posted, the pair netting to nothing on every account "
+			"and cost centre", _net_by_centre(original.name, c.name) == {} and _posted(c.name) > 0,
+			_net_by_centre(original.name, c.name))
+		if stock:
+			sle = [(x.warehouse, flt(x.actual_qty)) for x in frappe.get_all("Stock Ledger Entry",
+				filters={"voucher_no": c.name, "is_cancelled": 0}, fields=["warehouse", "actual_qty"])]
+			check(f"{what}: ...its stock back through the warehouse it moved through", {w for w, _q in sle} == {env.wh},
+				sle)
+
+
+def _subcontracting_rows_in_place(env):
+	"""R4-S3 on a Subcontracting Receipt, at save (an item core values: the
+	kernels refuse a subcontracting receipt of a periodic-valuation item):
+	its Cancellation, a copy, saves; a row's cost centre, warehouse or
+	project, or the header's supplier warehouse, changed off the desk is
+	refused."""
+	r = _routing_env(env)
+	scr = _subcontracting_receipt(env, r)
+	if scr is None:
+		return
+	child = scr.items[0].doctype
+	frappe.db.savepoint("cq_real")
+	real = _make("Subcontracting Receipt", scr.name)
+	check("subcontracting receipt: its real Cancellation saves, each row where its original row sits",
+		[(x.cost_center, x.warehouse) for x in real.items] == [(x.cost_center, x.warehouse) for x in scr.items],
+		[(x.cost_center, x.warehouse) for x in real.items])
+	frappe.db.rollback(save_point="cq_real")
+	_moved("subcontracting receipt: a row's cost centre changed off the desk", scr, _row_edit(cost_center=r.other),
+		_label_of(child, "cost_center"))
+	_moved("subcontracting receipt: a row's warehouse changed off the desk", scr, _row_edit(warehouse=r.wh2),
+		_label_of(child, "warehouse"))
+	if _pa():
+		_moved("subcontracting receipt: C3, its project changed", scr, _row_edit(project_accounting=r.free),
+			_label_of(child, "project_accounting"))
+	_moved("subcontracting receipt: the header's supplier warehouse changed off the desk", scr,
+		_head_edit(supplier_warehouse=r.wh2), "is not where", _label_of("Subcontracting Receipt", "supplier_warehouse"))
+
+
+def _subcontracting_receipt(env, r):
+	"""A Subcontracting Receipt of 2 of a finished good core values (FIFO),
+	its raw material backflushed from the supplier's warehouse."""
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_subcontracting_order
+	from erpnext.subcontracting.doctype.subcontracting_order.subcontracting_order import make_subcontracting_receipt
+
+	group = frappe.get_all("Item Group", filters={"is_group": 0}, limit=1, pluck="name")[0]
+
+	def item(code, **more):
+		if not frappe.db.exists("Item", code):
+			frappe.get_doc({"doctype": "Item", "item_code": code, "item_name": code, "item_group": group,
+				"stock_uom": "Nos", "valuation_method": "FIFO", **more}).insert(ignore_permissions=True)
+		return code
+
+	rm = item("_CQ-SC-RM", is_stock_item=1)
+	fg = item("_CQ-SC-FG", is_stock_item=1, is_sub_contracted_item=1)
+	svc = item("_CQ-SC-SVC", is_stock_item=0)
+	supplier_wh = _warehouse(env, "_CQ Supplier WH")
+	_se(env.company, "Material Receipt", rm, 10, supplier_wh, basic_rate=5)
+	# the second warehouse holds the raw material too, so core prices a
+	# supplier's warehouse moved there and only the place check speaks
+	_se(env.company, "Material Receipt", rm, 10, r.wh2, basic_rate=5)
+	bom = frappe.db.get_value("BOM", {"item": fg, "is_active": 1, "is_default": 1, "docstatus": 1})
+	if not bom:
+		b = frappe.get_doc({"doctype": "BOM", "item": fg, "company": env.company, "quantity": 1, "is_active": 1,
+			"is_default": 1, "rm_cost_as_per": "Valuation Rate", "items": [{"item_code": rm, "qty": 2}]})
+		b.insert(ignore_permissions=True)
+		b.submit()
+		bom = b.name
+	if not frappe.db.exists("Subcontracting BOM", {"finished_good": fg, "is_active": 1}):
+		frappe.get_doc({"doctype": "Subcontracting BOM", "finished_good": fg, "finished_good_qty": 1, "finished_good_bom": bom,
+			"service_item": svc, "service_item_qty": 1, "is_active": 1}).insert(ignore_permissions=True)
+	po = frappe.get_doc({"doctype": "Purchase Order", "company": env.company, "supplier": "_SMK Supplier",
+		"is_subcontracted": 1, "supplier_warehouse": supplier_wh, "schedule_date": nowdate(), "transaction_date": nowdate(),
+		"items": [{"item_code": svc, "qty": 2, "rate": 10, "fg_item": fg, "fg_item_qty": 2, "warehouse": env.wh,
+			"schedule_date": nowdate()}]})
+	po.insert(ignore_permissions=True)
+	po.submit()
+	sco = make_subcontracting_order(po.name)
+	sco.supplier_warehouse = supplier_wh
+	for x in sco.items:
+		x.warehouse = env.wh
+	sco.insert(ignore_permissions=True)
+	sco.submit()
+	scr = make_subcontracting_receipt(sco.name)
+	scr.posting_date, scr.set_posting_time = nowdate(), 1
+	for x in scr.items:
+		x.warehouse, x.cost_center = env.wh, r.main
+		x.update(r.row)
+	scr.insert(ignore_permissions=True)
+	scr.submit()
+	return scr
 
 
 # ------------------------------------------------------- standard cost
