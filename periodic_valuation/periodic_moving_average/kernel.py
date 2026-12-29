@@ -21,6 +21,11 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate, now_datetime
 
+# the kernels post on submit, past the document's validate and the platform's
+# save guard: the pair on a document is a mirror's, read with the platform's
+# one reader (`reversal.is_cancellation`), never tested again here
+from qcs_platform.core import reversal
+
 from periodic_valuation.shared.accounts import get_inventory_account, get_offset_account
 from periodic_valuation.shared.immutable import KERNEL_FLAG
 from periodic_valuation.shared.periods import assert_posting_allowed, get_open_period, get_period
@@ -572,7 +577,7 @@ def post_via_pma_kernel(controller, sl_entries):
 			title=_("Not Supported"),
 		)
 
-	is_cancellation = bool(controller.get("is_cancellation"))
+	is_cancellation = reversal.is_cancellation(controller)
 	is_return = bool(controller.get("is_return"))
 
 	_guard_rejected_qty(controller)
@@ -795,7 +800,7 @@ def _stamp_document_intent(controller, is_cancellation, is_return):
 def _pair_transfers(controller, entries):
 	"""Detect two-leg transfers (same voucher row, one negative + one positive
 	SLE) and split them from the normal flow."""
-	if controller.doctype != "Stock Entry" or controller.get("is_cancellation"):
+	if controller.doctype != "Stock Entry" or reversal.is_cancellation(controller):
 		return [], entries
 
 	by_detail = {}
@@ -1734,7 +1739,7 @@ def _post_backdated(controller, scope, prior_period, open_period, sle, is_return
 	inventory_account = get_inventory_account(scope.company, scope.item_code, scope.physical_warehouse)
 	srbnb = frappe.get_cached_value("Company", scope.company, "stock_received_but_not_billed")
 
-	if controller.get("is_cancellation"):
+	if reversal.is_cancellation(controller):
 		# DR-75: only a Material Issue's Cancellation reaches back (checked in
 		# _post_cancellation): booked in the previous period as the issue's
 		# exact mirror, netting its Out bucket there, then carried into the

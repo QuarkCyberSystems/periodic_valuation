@@ -24,7 +24,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, nowdate
 
-from qcs_platform.core.reversal import RETURN_MIRRORED, reversed_ones
+from qcs_platform.core.reversal import RETURN_MIRRORED, is_cancellation, is_mirror, reversed_ones
 
 # RETURN_MIRRORED, the platform's one list: the doctypes whose Cancellation is
 # built as the native return (negative quantities and totals, STD-014) and
@@ -74,7 +74,7 @@ def _make_cancellation(doctype, name, check_permission=True):
 
 	if original.docstatus != 1:
 		frappe.throw(_("Only submitted documents can be cancelled."))
-	if original.get("is_cancellation"):
+	if is_cancellation(original):
 		frappe.throw(_("{0} is itself a Cancellation document.").format(name))
 	# one Cancellation at a time; after one that took back part of a Stock
 	# Entry, another may take back what is left (D-123 amendment: an entry of
@@ -297,8 +297,10 @@ def validate_cancellation_date(doc, method=None):
 	cannot be taken back before it arrived, nor put back before it left
 	(client ticket STD-014, 08/10/2026: a 20-09 cancellation of a 02-10
 	receipt was accepted). Its own posting date is the date the reversal
-	posts on."""
-	if not doc.get("is_cancellation") or not doc.get("cancellation_against"):
+	posts on. A validate row, which may run before the platform's save
+	guard: a document that only carries the pair is no Cancellation and is
+	refused as one (`is_mirror`), not measured against what it names."""
+	if not is_mirror(doc):
 		return
 	from frappe.utils import get_datetime
 
@@ -581,8 +583,6 @@ def validate_cancellation_quantities(doc, method=None):
 	  receipt's mirror (stock -3 for a document saying 3 received). Nor is
 	  a document with one of the pair: the kernels read `is_cancellation`
 	  alone."""
-	from qcs_platform.core.reversal import is_mirror
-
 	if doc.doctype not in QUANTITY_DOCTYPES or not (doc.get("is_cancellation") or doc.get("cancellation_against")):
 		return
 	if not is_mirror(doc):

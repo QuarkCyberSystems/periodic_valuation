@@ -75,9 +75,12 @@ def _nothing_to_reverse(controller, sl_entries):
 	posted none of them, but posted the other method's? The user is told. Anything
 	else that finds nothing to reverse is left to the kernel, which refuses it: a
 	Cancellation naming an item its original never had among them."""
-	original = controller.get("cancellation_against")
-	if not controller.get("is_cancellation") or not original:
+	from qcs_platform.core.reversal import is_cancellation
+
+	# asked by the kernels as they post (on submit), past the save guard
+	if not is_cancellation(controller):
 		return False
+	original = controller.cancellation_against
 	items = {sle.get("item_code") for sle in sl_entries}
 	posted = set(frappe.get_all("Inventory Valuation Event", filters={
 		"source_doctype": controller.doctype, "source_docname": original, "is_cancelled": 0}, pluck="item_code"))

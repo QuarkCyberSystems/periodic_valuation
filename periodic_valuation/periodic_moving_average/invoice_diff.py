@@ -24,14 +24,20 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from qcs_platform.core.reversal import is_cancellation
+
 from periodic_valuation.periodic_moving_average.kernel import get_coverage_ratio, post_value_event
 
 
 def on_purchase_invoice_submit(doc, method=None):
-	if doc.get("is_cancellation") and not doc.get("update_stock"):
+	"""on_submit, and before_gl_preview of a saved draft: both after the
+	document's validate, the platform's save guard included, so the pair on
+	it is a mirror's and is read (`is_cancellation`), not tested again."""
+	cancels = is_cancellation(doc)
+	if cancels and not doc.get("update_stock"):
 		_reverse_invoice_diff(doc)
 		return
-	if doc.get("is_return") or doc.get("update_stock") or doc.get("is_cancellation"):
+	if doc.get("is_return") or doc.get("update_stock") or cancels:
 		return
 	kernel_map = frappe.get_hooks("valuation_kernels")
 	if not kernel_map:
@@ -120,9 +126,7 @@ def preview_invoice_diff(doc, method=None):
 
 def _reverse_invoice_diff(doc):
 	"""Cancellation PI: mirror the original PI's invoice-diff events."""
-	original = doc.get("cancellation_against")
-	if not original:
-		return
+	original = doc.cancellation_against
 	if not frappe.db.exists("Inventory Valuation Event",
 			{"source_doctype": "Purchase Invoice", "source_docname": original,
 			 "is_cancelled": 0}):
