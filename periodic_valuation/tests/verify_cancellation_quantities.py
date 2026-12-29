@@ -289,6 +289,7 @@ def _moving_average():
 	_case(_map_not_a_mirror, env)
 	_case(_holds_what_project_accounting_keeps, env)
 	_case(_rows_in_place, env)
+	_case(_maker_places_rows, env)
 	_case(_figures_mirror, env)
 	_case(_subcontracting_rows_in_place, env)
 	_case(_landed_cost_copy, env)
@@ -1398,6 +1399,35 @@ def _rows_in_place(env):
 				filters={"voucher_no": c.name, "is_cancelled": 0}, fields=["warehouse", "actual_qty"])]
 			check(f"{what}: ...its stock back through the warehouse it moved through", {w for w, _q in sle} == {env.wh},
 				sle)
+
+
+def _maker_places_rows(env):
+	"""Create Cancellation builds a receipt's, delivery's or invoice's
+	Cancellation with core's return maker, which clears the header's set
+	warehouse and does not copy a delivery row's cost centre; the maker puts
+	both back, so the real Cancellation of each - its row on a cost centre
+	of its own, a set warehouse on its header - saves where its original
+	sits, submits, and nets its original to nothing on every account and
+	cost centre."""
+	r = _routing_env(env)
+	it = env.item("_CQ-MAP-PLACE")
+	_map_pr(env, it, 20, 10)
+	party = {"Purchase Receipt": {"supplier": "_SMK Supplier"}, "Purchase Invoice": {"supplier": "_SMK Supplier"},
+		"Delivery Note": {"customer": "_SMK Customer"}, "Sales Invoice": {"customer": "_SMK Customer"}}
+	for doctype, more in (("Delivery Note", {}), ("Purchase Receipt", {}), ("Sales Invoice", {"update_stock": 1}),
+			("Purchase Invoice", {"update_stock": 1})):
+		doc = frappe.get_doc({"doctype": doctype, "company": env.company, **party[doctype], "posting_date": nowdate(),
+			"set_posting_time": 1, "set_warehouse": env.wh, **more,
+			"items": [{"item_code": it, "qty": 2, "rate": 10, "warehouse": env.wh, "cost_center": r.other}]})
+		doc.insert(ignore_permissions=True)
+		doc.submit()
+		c = _make(doctype, doc.name)
+		check(f"{doctype}: its real Cancellation keeps the row's own cost centre and the header's set warehouse",
+			(c.items[0].cost_center, c.get("set_warehouse")) == (r.other, doc.get("set_warehouse")),
+			(c.items[0].cost_center, c.get("set_warehouse"), doc.get("set_warehouse")))
+		_save_submit(c)
+		check(f"{doctype}: ...and posts there, netting its original to nothing on every account and cost centre",
+			_net_by_centre(doc.name, c.name) == {}, _net_by_centre(doc.name, c.name))
 
 
 def _figures_mirror(env):
