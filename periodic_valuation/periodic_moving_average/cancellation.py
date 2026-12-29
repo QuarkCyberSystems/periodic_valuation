@@ -353,10 +353,11 @@ QTY_FIELDS = ("qty", "transfer_qty", "stock_qty", "received_qty", "received_stoc
 # quantity doctypes and on every row, stock or not: the item and its unit, its
 # warehouses, its account, its cost centre and project, and every accounting
 # dimension the row carries (`_row_place`; project_accounting's project and WBS
-# are two). Each is compared as the row holds it, and the row's attribution as
-# core posts it besides (the row's value, else the header's, else the
-# company's cost centre). A row off its original's place would post the
-# reversal there and leave the pair apart: an invoice's -100.00 on one cost
+# are two). Each is compared as the row holds it; what core posts for a row
+# without its own value (the header's, else the company's cost centre) comes
+# from the header, which is held too (`_header_place`). A row off its
+# original's place would post the reversal there and leave the pair apart:
+# an invoice's -100.00 on one cost
 # centre and its +100.00 on another, a receipt's 3 taken out of a warehouse
 # they never entered. The platform's Additional Costs share and
 # project_accounting's reversal lines and routing read the original's row by
@@ -613,7 +614,7 @@ def validate_cancellation_quantities(doc, method=None):
 	  Stock among it), and each row - stock or not,
 	  with an item or without - where its original row sits (ROW_PLACE:
 	  item, unit, warehouses, account, cost centre, project, every
-	  accounting dimension; and the row's attribution as core posts it);
+	  accounting dimension);
 	  and, for every document but a Stock Entry, each row's quantity, rate
 	  and amount, the totals and the taxes. Rows pair as `original_rows`
 	  pairs them: a return's by their link, a copy's by idx.
@@ -723,13 +724,11 @@ def refuse_unlike_original(doc, original, pairs):
 	"""A Cancellation takes its original back as it was posted: its header
 	where the original's sits and, on an invoice, moving stock as the
 	original did (MOVES_STOCK), every row where its original row sits
-	(ROW_PLACE, and the row's attribution as core posts it), and - for a
+	(ROW_PLACE and the row's accounting dimensions), and - for a
 	document taken back whole - every row's quantity, rate and amount, the
 	totals and each taxes row (ROW_FIGURES, ROW_RATES, HEADER_FIGURES, the
 	TAX_ fields), the return's sign aside. One refusal names every field that
 	differs, by its label."""
-	from qcs_platform.ledger import attribution as attr
-
 	whole = doc.doctype not in PARTIAL_DOCTYPES
 	sign = -1 if doc.doctype in RETURN_MIRRORED else 1
 	unlike = []
@@ -751,8 +750,6 @@ def refuse_unlike_original(doc, original, pairs):
 			unlike.append(_("row {0} is no row of {1}").format(row.idx, original.name))
 			continue
 		moved = [_label(row, f) for f in _row_place(row) if _differs(f, row.get(f), theirs.get(f))]
-		mine, its = attr.row_attribution(doc, row), attr.row_attribution(original, theirs)
-		moved += [_label(row, f) for f in attr.attribution_fields() if f != "voucher_detail_no" and mine.get(f) != its.get(f)]
 		if whole:
 			moved += [_label(row, f) for f in ROW_FIGURES if row.meta.has_field(f)
 				and _figure_differs(row, f, row.get(f), sign * flt(theirs.get(f)))]
