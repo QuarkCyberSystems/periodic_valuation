@@ -541,7 +541,8 @@ def _strangers(env):
 		# refused at submit by the kernel, "no valuation events found")
 		for how, edit in (("in place of it", swapped), ("beside it", added)):
 			said = _refusal(lambda edit=edit: _cancel(issue, edit))
-			check(f"{what}, {how}, is refused", "is not row" in said, said or "accepted")
+			check(f"{what}, {how}, is refused", "taken back as it was posted" in said
+				and ("is not row" in said or "is no row" in said), said or "accepted")
 		check(f"{what}: the issue can still be cancelled as it is", _refusal(lambda: _cancel(issue)) == "")
 
 

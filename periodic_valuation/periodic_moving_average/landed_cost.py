@@ -18,6 +18,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from qcs_platform.core.reversal import is_cancellation
+
 from periodic_valuation.periodic_moving_average.kernel import get_coverage_ratio, post_value_event
 from periodic_valuation.shared.accounts import get_offset_account
 
@@ -49,7 +51,10 @@ def handle_landed_cost(lcv):
 			title=_("Immutable Ledger"),
 		)
 
-	if lcv.get("is_cancellation"):
+	# the voucher's on_submit (core's update_landed_cost), past its validate:
+	# the save guard and the exact-copy check (cancellation.py
+	# validate_cancellation_copy) have passed, so the pair is a mirror's
+	if is_cancellation(lcv):
 		reverse_cost_events(lcv)
 		return True
 

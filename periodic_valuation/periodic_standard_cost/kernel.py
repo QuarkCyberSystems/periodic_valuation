@@ -24,6 +24,10 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate
 
+# posting on submit, past the platform's save guard: the pair is a mirror's,
+# read with the platform's one reader
+from qcs_platform.core import reversal
+
 from periodic_valuation.periodic_standard_cost.engine import (
 	StdEngine,
 	backdate_entry_date,
@@ -48,7 +52,7 @@ def post_via_std_kernel(controller, sl_entries):
 			title=_("Not Supported"),
 		)
 	is_return = bool(controller.get("is_return"))
-	is_cancellation = bool(controller.get("is_cancellation"))
+	is_cancellation = reversal.is_cancellation(controller)
 
 	# DR-17 idempotency: a re-entered voucher must not double-post
 	from periodic_valuation.shared.routing import rows_to_post
@@ -93,7 +97,7 @@ def _post_entry(controller, sle, is_return):
 	period = assert_posting_allowed(company, posting_date)
 	engine = StdEngine(company, item_code, sle.get("warehouse"))
 
-	if controller.get("is_cancellation"):
+	if reversal.is_cancellation(controller):
 		_post_cancellation_std(controller, engine, sle, period)
 		return
 

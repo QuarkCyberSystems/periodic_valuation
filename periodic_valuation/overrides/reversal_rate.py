@@ -32,20 +32,22 @@ recalculates on each validate, and doc_events run after the controller method.
 import frappe
 from frappe.utils import flt
 
+from qcs_platform.core.reversal import is_cancellation
+
 
 def restore_original_rates(doc, method=None):
-	if not doc.get("is_cancellation") or not doc.get("cancellation_against"):
-		return
 	if doc.doctype != "Stock Entry":
 		# Only Stock Entry re-derives its rate from live valuation. Purchase
 		# Receipt / Delivery Note carry the transacted price, which copy_doc
 		# already preserves.
 		return
-
-	try:
-		original = frappe.get_doc(doc.doctype, doc.cancellation_against)
-	except frappe.DoesNotExistError:
+	# A validate row: the platform's pair guard, a "*" before_validate row,
+	# has refused any document carrying the pair that is no mirror (frappe
+	# runs the whole before_validate event before validate), so the pair is
+	# a mirror's and its original exists and is submitted.
+	if not is_cancellation(doc):
 		return
+	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
 
 	# each row's own original row, paired as the kernels pair it (a further
 	# Cancellation leaves out the rows already taken back, so the positions

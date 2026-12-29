@@ -16,7 +16,7 @@ import frappe
 from frappe import _
 
 from qcs_platform.contracts import API_VERSION, Action, Dependent, Refusal, Registration, View
-from qcs_platform.core.reversal import reversed_by
+from qcs_platform.core.reversal import is_cancellation, reversed_by
 from qcs_platform.ledger.policies import PostedNeverDeleted
 
 from periodic_valuation.overrides.cancel_guard import has_routed_items
@@ -62,12 +62,15 @@ class ValuationLedgerAdapter(PostedNeverDeleted):
 		# never on a Cancellation document, never while one stands against the
 		# original - a draft included, since make_cancellation refuses a second -
 		# unless it took back part of a receipt, a delivery or a stock entry and
-		# the rest can still go (can_take_back, D-123 amendment)
+		# the rest can still go (can_take_back, D-123 amendment). Asked of a
+		# saved document (the form's ui_state, a cancel, another owner's
+		# reversal offer), which passed the platform's save guard: the pair on
+		# it is a mirror's, so the flag is read, not tested again
 		from periodic_valuation.periodic_moving_average.cancellation import can_take_back
 
 		return (
 			doc.doctype not in NOT_REVERSIBLE
-			and not doc.get("is_cancellation")
+			and not is_cancellation(doc)
 			and (not reversed_by(doc.doctype, doc.name, include_drafts=True) or can_take_back(doc.doctype, doc.name))
 		)
 
@@ -111,7 +114,8 @@ class ValuationLedgerAdapter(PostedNeverDeleted):
 		)
 
 	def locked_fields(self, doc):
-		if not doc.get("is_cancellation"):
+		# asked by ui_state of a saved document, past the save guard
+		if not is_cancellation(doc):
 			return ()
 		return tuple(f.fieldname for f in doc.meta.fields if f.fieldname not in REVERSAL_EDITABLE)
 
@@ -201,11 +205,17 @@ PLATFORM_CONTRACT = "0.2"
 # cancelled_costs_in_parts (D-127): a Stock Entry with Additional Costs is taken back in
 # parts, and the platform gives each part its share of every cost; before it a part's
 # costs were rounded on their own (76.65 back of 76.67, 0.02 left on the row's account)
-# cancellation_mirror: a document carrying the reversal pair is refused at save unless it is
-# its original's Cancellation (validate_cancellation_quantities), by the platform's one test
+# cancellation_mirror: the platform's one test of "is this its original's Cancellation"
+# cancellation_pair_guard: the platform refuses, at before_validate, a document carrying the
+# pair (or half of it) that is no mirror; this app's validate rows, its kernels and its own
+# doctype then read the pair as the mirror's (is_cancellation) and no longer refuse it themselves
+# hooks_current: the doc_events the site serves are the installed apps' own; with a hook cache
+# older than the code (no clear-cache after a deploy) this app's save-time rules - whole or
+# refused, at most what is left, in place - would not run, so its postings fail closed instead,
+# naming `bench --site <site> clear-cache`
 REQUIRES = (
 	"P1", "P2", "P2b", "P4", "P6", "P10", "bases:valuation_sockets", "handover_source", "handover_receiver", "posting_guards",
-	"cancelled_costs_in_parts", "cancellation_mirror",
+	"cancelled_costs_in_parts", "cancellation_mirror", "cancellation_pair_guard", "hooks_current",
 )
 
 
