@@ -70,7 +70,13 @@ F2  DR-74 recovers at the issue's unrounded cost (handoff A46): 1,155 / 9 =
     back in parts is priced on the quantity back so far: the issue of 3 in
     thirds gives 128.33, 128.34, 128.33 and leaves 256.67 consumed. A return
     posted before the fix at a cent-rounded cost gets one Rev Fut-Re of the
-    difference at its next sync, and nothing at the one after.
+    difference at its next sync, and nothing at the one after. Plain
+    referenced returns 1 + 1 + 1 are priced so too (R307): 128.33, 128.34,
+    128.33, and their two bridges at a standard change of 0.334 a unit - the
+    backdate bridge of an SR - Future dated in the previous open month
+    (Return - Rev) and the release-switch bridge of one dated before a cost
+    switched on its release today (Rev Rel) - are 0.33, 0.34, 0.33, one
+    return of 3's 1.00, not 3 x 0.33.
 A whole Cancellation posts what it always posted (its figures are checked
 here; the existing cancellation suites hold the rest).
 
@@ -2034,7 +2040,8 @@ def _previous_period_returns():
 	frappe.db.commit()
 	env = frappe._dict(wh=wh, a=_accounts())
 	for case in (_a46_issue, _a46_sale_settled_first, _a46_sale_settled_after, _a46_return_taken_back_in_part,
-			_a46_issue_in_thirds, _a46_returns_in_thirds, _a46_return_before_the_fix):
+			_a46_issue_in_thirds, _a46_returns_in_thirds, _a46_return_before_the_fix, _bridged_returns_backdated,
+			_bridged_returns_release_switch):
 		_case(case, env)
 
 
@@ -2167,6 +2174,85 @@ def _a46_returns_in_thirds(env):
 	sr = [flt(e.total_ac) for r in rets for e in _ives(r.name) if e.std_trans == "SR - Future"]
 	check(f"A46 returns 1 + 1 + 1: they come back at 128.33, 128.34 and 128.33 ({sr})", sr == [128.33, 128.34, 128.33], sr)
 	check("A46 returns 1 + 1 + 1: 256.67 stays consumed", _consumed(it) == 256.67, _consumed(it))
+
+
+def _bridges(it, trans, returns):
+	"""The bridges the returns posted (a release's own revaluation of the
+	stock on hand is no return's)."""
+	return [flt(e.total_sc) for e in frappe.get_all("Inventory Valuation Event", filters={"item_code": it,
+		"std_trans": trans, "is_cancelled": 0, "source_docname": ("in", [r.name for r in returns])},
+		fields=["total_sc"], order_by="creation asc")]
+
+
+def _returns_against_one(label, build, trans, want_parts, want_whole):
+	"""R307: an SR - Future's bridge, at a standard change that is no whole
+	cent, is priced on the quantity returned so far like the SR - Future
+	itself: three plain returns of 1 bridge what one return of 3 bridges,
+	not three times the bridge of 1. `build()` -> (item, delivery, the
+	returns' date); each run is rolled back."""
+	frappe.db.savepoint("cq_bridge")
+	it, dn, on = build()
+	whole = _bridges(it, trans, [_return_of("Delivery Note", dn, 3, posting_date=on)])
+	frappe.db.rollback(save_point="cq_bridge")
+	it, dn, on = build()
+	rets = [_return_of("Delivery Note", dn, 1, posting_date=on) for _n in range(3)]
+	parts = _bridges(it, trans, rets)
+	sr = [e.std_trans for r in rets for e in _ives(r.name) if e.std_trans == "SR - Future"]
+	frappe.db.rollback(save_point="cq_bridge")
+	check(f"{label}: each return of 1 posts SR - Future", sr == ["SR - Future"] * 3, sr)
+	check(f"{label}: one return of 3 bridges {want_whole}", whole == [want_whole], whole)
+	check(f"{label}: 1 + 1 + 1 bridge {' + '.join(map(str, want_parts))} = {want_whole}, as one return of 3 "
+		f"(not 3 x {want_parts[0]})", parts == want_parts and flt(sum(parts), 2) == want_whole, parts)
+
+
+def _bridged_returns_backdated(env):
+	"""R307, the backdate bridge (Return - Rev): a delivery of 3 two months
+	back at 120; the previous month's standard 150, this month's 150.334 (a
+	change of 0.334 a unit); returns of 1 dated in the previous open month
+	post SR - Future there and are bridged into this month at 0.33, 0.34,
+	0.33 - 1.00, one return of 3's bridge - where 3 x 0.33 = 0.99."""
+	def build():
+		p = _std_setup()
+		before = add_months(p.prev, -1)
+		pack.freeze_open_periods()
+		pack.make_period(before.year, before.month, "OPEN")
+		it = pack.std_item("_CQ-R307-BD")
+		pack.scv_release(it, before.year, before.month, 120)
+		pack.make_pr(it, env.wh, 10, 120, posting_date=str(before))
+		dn = pack.make_dn(it, env.wh, 3, posting_date=str(add_days(before, 4)))
+		pack.open_month_after(before)
+		pack.scv_release(it, p.prev.year, p.prev.month, 150)
+		pack.open_month_after(p.prev)
+		pack.scv_release(it, p.cur.year, p.cur.month, 150.334)
+		return it, dn, add_days(p.prev, 9)
+
+	_returns_against_one("R307 backdated SR - Future bridged at 0.334", build, "Return - Rev", [0.33, 0.34, 0.33], 1.0)
+
+
+def _bridged_returns_release_switch(env):
+	"""R307, the release-switch bridge (Rev Rel): a delivery of 3 last month
+	at 10; this month's cost switched today on its release to 10.334 (a
+	legacy version, DR-50); returns of 1 dated earlier this month post
+	SR - Future at 10 and are bridged to today's cost at 0.33, 0.34, 0.33 -
+	1.00, one return of 3's bridge."""
+	from periodic_valuation.tests import verify_std_legacy_release_switch as legacy
+
+	today = getdate(nowdate())
+	if today.day < 3:
+		print("SKIP R307 release switch: no earlier day in this month to date the returns before the switch")
+		return
+
+	def build():
+		p = _std_setup()
+		it = pack.std_item("_CQ-R307-REL")
+		legacy._cost_as_before(it, p.prev, 10)
+		pack.make_pr(it, env.wh, 10, 10, posting_date=str(add_days(p.prev, 1)))
+		dn = pack.make_dn(it, env.wh, 3, posting_date=str(add_days(p.prev, 4)))
+		legacy._switched(it, 10.334, today)
+		return it, dn, add_days(p.cur, 1)
+
+	_returns_against_one("R307 SR - Future under a release switch to 10.334", build, "Rev Rel", [0.33, 0.34, 0.33],
+		1.0)
 
 
 def _a46_return_before_the_fix(env):
