@@ -363,11 +363,16 @@ QTY_FIELDS = ("qty", "transfer_qty", "stock_qty", "received_qty", "received_stoc
 # its idx, so the row there must be this row.
 ROW_PLACE = ("item_code", "uom", "conversion_factor", "s_warehouse", "t_warehouse", "warehouse", "from_warehouse",
 	"target_warehouse", "rejected_warehouse", "expense_account", "income_account", "cost_center", "project")
-# ...and the header's fields a row takes its routing from: core posts a row's
-# project, cost centre and dimensions from the header where the row has none,
-# and fills an empty row warehouse from the set warehouses
-HEADER_PLACE = ("project", "cost_center", "set_warehouse", "set_from_warehouse", "set_target_warehouse",
-	"rejected_warehouse", "supplier_warehouse", "from_warehouse", "to_warehouse")
+# ...and the header's fields that a posting is made from, on each doctype: the
+# project and every accounting dimension (core's get_gl_dict and the stock GL
+# take them from the header where a row has none, and so does the kernels'
+# attribution), the cost centre (an invoice's party, tax and rounding legs, a
+# subcontracting receipt's legs, the kernels' attribution where a row has
+# none) and, where raw materials are consumed from it, the supplier's
+# warehouse (`supplied_items`). The set warehouses, a header's rejected
+# warehouse and a Stock Entry's default warehouses are not held: core only
+# fills an empty row warehouse from them, and every row's warehouses are held.
+HEADER_PLACE = ("project", "cost_center")
 # A document taken back whole (every doctype but a Stock Entry) is its
 # original's mirror at its figures too, on every row - a row without an item
 # and a service row included - and in its totals and its taxes: a credit note
@@ -667,7 +672,12 @@ def _row_place(row):
 def _header_place(doc):
 	from qcs_platform.ledger import attribution as attr
 
-	return [f for f in (*HEADER_PLACE, *attr.dimension_fields(doc.doctype)) if doc.meta.has_field(f)]
+	held = [*HEADER_PLACE, *attr.dimension_fields(doc.doctype)]
+	if doc.get("supplied_items"):
+		# a subcontracting receipt's raw materials (or a receipt's or invoice's
+		# under the old subcontracting flow) are consumed from it
+		held.append("supplier_warehouse")
+	return [f for f in held if doc.meta.has_field(f)]
 
 
 def _differs(fieldname, mine, its):
@@ -751,11 +761,12 @@ def _figure_differs(doc, fieldname, mine, its):
 
 def place_as_original(cancellation, original):
 	"""Put a Cancellation built as core's return back where its original was
-	posted: core's return maker leaves the header's set warehouse empty (a
-	delivery's at the company's return warehouse), puts a returned delivery
-	or sales row into that return warehouse, and does not copy a delivery
-	row's cost centre (no_copy). A Cancellation is its original's mirror,
-	so each place field of the header and of every row is the original's."""
+	posted: core's return maker puts a returned delivery or sales row into
+	the company's return warehouse, where one is set, and does not copy a
+	delivery row's cost centre (no_copy). A Cancellation is its original's
+	mirror, so each place field of the header and of every row is the
+	original's. (The header's set warehouse it leaves as core's maker set it:
+	nothing posts from it.)"""
 	for f in _header_place(cancellation):
 		cancellation.set(f, original.get(f))
 	for row, theirs in original_rows(cancellation, original):

@@ -36,11 +36,14 @@ R4-S3 every Cancellation sits where its original was posted, on all six
     service invoice) or a subcontracting receipt posted before its project
     enforced, with a row's cost centre, warehouse or project (C3: to a
     project that does not enforce) or the header's cost centre, project or
-    supplier warehouse changed through the API, is refused at save and at
-    submit and posts nothing; the real one keeps every row where its
-    original row sits (project_accounting keeps each) and nets its original
-    to nothing on every account and cost centre. The fields held include
-    every field project_accounting keeps a Cancellation's row by. A document
+    supplier warehouse (where raw materials are consumed from it) changed
+    through the API, is refused at save and at submit and posts nothing; the
+    real one keeps every row where its original row sits (project_accounting
+    keeps each) and nets its original to nothing on every account and cost
+    centre. The fields held include every field project_accounting keeps a
+    Cancellation's row by. The header's set warehouses are not held (core
+    posts nothing from them): a draft made before this rule, its set
+    warehouse cleared by core's return maker, still submits. A document
     taken back whole is its original at its figures too, an item-less row
     included: a credit or debit note at half its rate carrying the pair is
     refused. A Landed Cost Voucher's or an Item Cost Adjustment's
@@ -290,6 +293,7 @@ def _moving_average():
 	_case(_holds_what_project_accounting_keeps, env)
 	_case(_rows_in_place, env)
 	_case(_maker_places_rows, env)
+	_case(_pre_change_drafts, env)
 	_case(_figures_mirror, env)
 	_case(_subcontracting_rows_in_place, env)
 	_case(_landed_cost_copy, env)
@@ -1403,12 +1407,12 @@ def _rows_in_place(env):
 
 def _maker_places_rows(env):
 	"""Create Cancellation builds a receipt's, delivery's or invoice's
-	Cancellation with core's return maker, which clears the header's set
-	warehouse and does not copy a delivery row's cost centre; the maker puts
-	both back, so the real Cancellation of each - its row on a cost centre
-	of its own, a set warehouse on its header - saves where its original
-	sits, submits, and nets its original to nothing on every account and
-	cost centre."""
+	Cancellation with core's return maker, which does not copy a delivery
+	row's cost centre; the maker puts it back, so the real Cancellation of
+	each - its row on a cost centre of its own, a set warehouse on its
+	header (which core's maker clears, and which is not held: nothing posts
+	from it) - saves where its original sits, submits, and nets its original
+	to nothing on every account and cost centre."""
 	r = _routing_env(env)
 	it = env.item("_CQ-MAP-PLACE")
 	_map_pr(env, it, 20, 10)
@@ -1422,12 +1426,56 @@ def _maker_places_rows(env):
 		doc.insert(ignore_permissions=True)
 		doc.submit()
 		c = _make(doctype, doc.name)
-		check(f"{doctype}: its real Cancellation keeps the row's own cost centre and the header's set warehouse",
-			(c.items[0].cost_center, c.get("set_warehouse")) == (r.other, doc.get("set_warehouse")),
-			(c.items[0].cost_center, c.get("set_warehouse"), doc.get("set_warehouse")))
+		check(f"{doctype}: its real Cancellation keeps the row's own cost centre and saves",
+			c.items[0].cost_center == r.other and bool(c.name), (c.items[0].cost_center, c.get("set_warehouse")))
 		_save_submit(c)
 		check(f"{doctype}: ...and posts there, netting its original to nothing on every account and cost centre",
 			_net_by_centre(doc.name, c.name) == {}, _net_by_centre(doc.name, c.name))
+
+
+def _pre_change_drafts(env):
+	"""A Cancellation draft made before this rule, as c43e5bd's Create
+	Cancellation made it - core's return of the original with the pair set,
+	no field put back: a receipt's, with its header's set warehouse cleared
+	by core's maker, still saves and submits (the set warehouse is not held:
+	core posts nothing from it) and nets its original to nothing; a
+	delivery's, whose row core's maker left on the company's cost centre
+	where the delivery's row sat on another, is refused naming the cost
+	centre - a real mismatch, which the user makes again."""
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+	r = _routing_env(env)
+	it = env.item("_CQ-MAP-OLDDRAFT")
+	_map_pr(env, it, 20, 10)
+
+	def old_draft(original):
+		c = make_return_doc(original.doctype, original.name)
+		c.update({"is_cancellation": 1, "cancellation_against": original.name, "posting_date": nowdate(),
+			"set_posting_time": 1})
+		return c
+
+	pr = frappe.get_doc({"doctype": "Purchase Receipt", "company": env.company, "supplier": "_SMK Supplier",
+		"posting_date": nowdate(), "set_posting_time": 1, "set_warehouse": env.wh,
+		"items": [{"item_code": it, "qty": 2, "rate": 10, "warehouse": env.wh, "cost_center": r.main}]})
+	pr.insert(ignore_permissions=True)
+	pr.submit()
+	c = old_draft(pr)
+	check("pre-change receipt draft: core's maker cleared its set warehouse",
+		pr.set_warehouse and not c.get("set_warehouse"), (pr.set_warehouse, c.get("set_warehouse")))
+	c.insert(ignore_permissions=True)
+	c.submit()
+	check("pre-change receipt draft: it saves and submits, netting the receipt to nothing",
+		c.docstatus == 1 and _net_by_centre(pr.name, c.name) == {}, _net_by_centre(pr.name, c.name))
+
+	dn = frappe.get_doc({"doctype": "Delivery Note", "company": env.company, "customer": "_SMK Customer",
+		"posting_date": nowdate(), "set_posting_time": 1,
+		"items": [{"item_code": it, "qty": 2, "rate": 10, "warehouse": env.wh, "cost_center": r.other}]})
+	dn.insert(ignore_permissions=True)
+	dn.submit()
+	ok, msg = _refused(lambda: old_draft(dn).insert(ignore_permissions=True), "taken back as it was posted",
+		_label_of(dn.items[0].doctype, "cost_center"))
+	check("pre-change delivery draft, its row left on the company's cost centre: refused, naming the cost centre",
+		ok, msg)
 
 
 def _figures_mirror(env):
