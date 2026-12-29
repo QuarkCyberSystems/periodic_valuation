@@ -24,10 +24,11 @@ import frappe
 from frappe import _
 from frappe.utils import flt, nowdate
 
-from qcs_platform.core.reversal import reversed_ones
+from qcs_platform.core.reversal import RETURN_MIRRORED, reversed_ones
 
-# built as the native return: negative quantities and totals (STD-014)
-RETURN_SHAPED = ("Purchase Invoice", "Sales Invoice", "Purchase Receipt", "Delivery Note")
+# RETURN_MIRRORED, the platform's one list: the doctypes whose Cancellation is
+# built as the native return (negative quantities and totals, STD-014) and
+# which the platform's test reads as a mirror only when it is that return
 
 CANCELLABLE = (
 	"Purchase Receipt",
@@ -87,11 +88,11 @@ def _make_cancellation(doctype, name, check_permission=True):
 
 	_block_if_has_dependents(doctype, name, original)
 
-	if doctype in RETURN_SHAPED and original.get("is_return"):
+	if doctype in RETURN_MIRRORED and original.get("is_return"):
 		# ERPNext has no return of a return: the un-return is the return's
 		# copy with the signs reversed (DR-72, below)
 		cancellation = _un_return(original)
-	elif doctype in RETURN_SHAPED:
+	elif doctype in RETURN_MIRRORED:
 		# A PI/SI reversal is a debit/credit note: this reverses the party
 		# accounting (creditor/debtor, SRBNB/GRIR) and nets the receipt's
 		# billing status natively, so the receipt returns to 'To Bill' and can
@@ -630,7 +631,7 @@ def _refuse_not_a_mirror(doc):
 				_(doc.doctype)),
 			title=_("Not a Cancellation"),
 		)
-	if doc.doctype in RETURN_SHAPED:
+	if doc.doctype in RETURN_MIRRORED:
 		why = _("the Cancellation of a {0} is its return, made with Create Cancellation on {1}").format(
 			_(doc.doctype), against)
 	else:
