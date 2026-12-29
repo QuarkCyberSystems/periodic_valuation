@@ -1592,8 +1592,9 @@ def _withholding(env):
 	before_save and before_submit, after every validate row, it passes. The
 	real Cancellation of a payment-mode and of an invoice-mode invoice of
 	100.00 saves, submits at minus its invoice and nets it to nothing; one
-	given a charge row off the desk is still refused. Run where
-	treasury_management is installed."""
+	given charge rows off the desk is still refused, by this app's check
+	(the charges net to nothing, so Treasury's refusal of a partial note
+	does not speak first). Run where treasury_management is installed."""
 	if "treasury_management" not in frappe.get_installed_apps():
 		check("withholding: not run here (treasury_management is not installed)", True)
 		return
@@ -1621,12 +1622,15 @@ def _withholding(env):
 				f"{len(pi.taxes)} withholding row(s)", flt(pi.grand_total, 2) == (100 if mode == "PAYMENT" else 90)
 				and len(pi.taxes) == (0 if mode == "PAYMENT" else 1), (pi.grand_total, withheld))
 
-			def charge(c):
-				c.append("taxes", {"charge_type": "Actual", "account_head": e.expense, "description": "_CQ charge",
-					"tax_amount": -5, "cost_center": e.cost_center, "category": "Total", "add_deduct_tax": "Add"})
+			def charges(c):
+				# two that net to nothing: the note stays whole, so Treasury's own
+				# check of a partial note does not speak, and this app's does
+				for amount in (-5, 5):
+					c.append("taxes", {"charge_type": "Actual", "account_head": e.expense, "description": "_CQ charge",
+						"tax_amount": amount, "cost_center": e.cost_center, "category": "Total", "add_deduct_tax": "Add"})
 
-			_moved(f"{mode}-mode withholding: a real draft given a charge row off the desk", pi, charge,
-				"taken back as it was posted", "rows where")
+			_moved(f"{mode}-mode withholding: a real draft given two charge rows off the desk that net to nothing", pi,
+				charges, "taken back as it was posted", "rows where")
 			ok, c = True, None
 			try:
 				c = _save_submit(_make("Purchase Invoice", pi.name))
