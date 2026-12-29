@@ -608,8 +608,9 @@ def validate_cancellation_quantities(doc, method=None):
 	before anything posts, for both methods.
 
 	- The document is its original taken back as it was posted
-	  (`refuse_unlike_original`): its header (an invoice's Update Stock
-	  among it), and each row - stock or not,
+	  (`refuse_unlike_original`, held at before_save and before_submit by
+	  `validate_cancellation_mirror`): its header (an invoice's Update
+	  Stock among it), and each row - stock or not,
 	  with an item or without - where its original row sits (ROW_PLACE:
 	  item, unit, warehouses, account, cost centre, project, every
 	  accounting dimension; and the row's attribution as core posts it);
@@ -664,8 +665,33 @@ def validate_cancellation_quantities(doc, method=None):
 			_refuse_more_than_left(doc, original, w, state)
 		if not part and flt(state.left - w.qty, 6) > 0:
 			_refuse_part(doc, original, w, state)
-	# after the quantity rule, whose words say how a part is taken back
-	refuse_unlike_original(doc, original, pairs)
+	# that it is its original taken back as it was posted is held after
+	# every app's validate (validate_cancellation_mirror), and so after the
+	# quantity rule, whose words say how a part is taken back
+
+
+def validate_cancellation_mirror(doc, method=None):
+	"""before_save and before_submit of the six quantity doctypes: a
+	Cancellation is its original taken back as it was posted
+	(`refuse_unlike_original`: the header, Update Stock, every row's place,
+	and for a document taken back whole its figures, totals and taxes).
+
+	Not a validate row: frappe runs the controller's validate and every
+	app's validate rows, then before_save on a save or before_submit on a
+	submit (an insert sent submitted included; document.py
+	run_before_save_methods), so this reads the document as it will post,
+	after every later validate row has done its part. Core recomputes a
+	withholding row on the return its maker builds, and
+	treasury_management's validate takes a payment-mode one off the note
+	again; held at validate, this app's rows ran between the two and refused
+	the real Cancellation of such an invoice. With flags.ignore_validate
+	frappe skips validate, before_save and before_submit alike, as it skipped
+	this check when it was a validate row; the platform's pair guard still
+	runs there (before_validate), so what passes there is a mirror."""
+	if doc.doctype not in QUANTITY_DOCTYPES or not is_cancellation(doc):
+		return
+	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
+	refuse_unlike_original(doc, original, original_rows(doc, original))
 
 
 def _row_place(row):

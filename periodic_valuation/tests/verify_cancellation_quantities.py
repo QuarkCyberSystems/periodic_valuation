@@ -299,6 +299,7 @@ def _moving_average():
 	_case(_pre_change_drafts, env)
 	_case(_figures_mirror, env)
 	_case(_moves_stock_as_original, env)
+	_case(_withholding, env)
 	_case(_subcontracting_rows_in_place, env)
 	_case(_landed_cost_copy, env)
 	_case(_cost_adjustment_copy, env)
@@ -1579,6 +1580,66 @@ def _moves_stock_as_original(env):
 			c.update_stock == 1 and _sle(c.name) == [back] and _gl(inv.name, c.name) == {}, (_sle(c.name),
 				_gl(inv.name, c.name)))
 	check("the Bin is back at the 20 received", _bin(it, env.wh) == 20, _bin(it, env.wh))
+
+
+def _withholding(env):
+	"""A purchase invoice carrying treasury_management's withholding is
+	cancelled by Create Cancellation: core recomputes the withholding row on
+	the return its maker builds, and Treasury's validate takes a
+	payment-mode one off the note again, after this app's validate rows. Held
+	at validate, the mirror check refused the real Cancellation of a
+	payment-mode invoice ("... has 1 rows where ... has 0"); held at
+	before_save and before_submit, after every validate row, it passes. The
+	real Cancellation of a payment-mode and of an invoice-mode invoice of
+	100.00 saves, submits at minus its invoice and nets it to nothing; one
+	given a charge row off the desk is still refused. Run where
+	treasury_management is installed."""
+	if "treasury_management" not in frappe.get_installed_apps():
+		check("withholding: not run here (treasury_management is not installed)", True)
+		return
+	from treasury_management import dimension
+	from treasury_management.tests import smoke_stage3 as s3
+	from treasury_management.tests import smoke_stage5 as s5
+
+	def clear():
+		s3._clear_caches()
+		frappe.cache().delete_value("treasury_managed_main_banks")
+		frappe.cache().delete_value(dimension.WHT_CACHE)
+
+	frappe.db.savepoint("cq_wht")
+	try:
+		frappe.db.delete("Treasury Settings", {"company": s3._company()})
+		clear()
+		e = s5._env()
+		clear()
+		modes = {"PAYMENT": s5._category(e, "CQ PAYMENT", "PAYMENT"), "INVOICE": s5._category(e, "CQ INVOICE", "INVOICE")}
+		s5._roles(e, *modes.values())
+		for mode, category in modes.items():
+			pi = frappe.get_doc("Purchase Invoice", s5._pi(e, 100, category).name)
+			withheld = sum(flt(t.tax_amount) for t in pi.taxes)
+			check(f"{mode}-mode withholding: the invoice of 100.00 posts {flt(pi.grand_total, 2)} with "
+				f"{len(pi.taxes)} withholding row(s)", flt(pi.grand_total, 2) == (100 if mode == "PAYMENT" else 90)
+				and len(pi.taxes) == (0 if mode == "PAYMENT" else 1), (pi.grand_total, withheld))
+
+			def charge(c):
+				c.append("taxes", {"charge_type": "Actual", "account_head": e.expense, "description": "_CQ charge",
+					"tax_amount": -5, "cost_center": e.cost_center, "category": "Total", "add_deduct_tax": "Add"})
+
+			_moved(f"{mode}-mode withholding: a real draft given a charge row off the desk", pi, charge,
+				"taken back as it was posted", "rows where")
+			ok, c = True, None
+			try:
+				c = _save_submit(_make("Purchase Invoice", pi.name))
+			except frappe.ValidationError as exc:
+				ok, c = False, str(exc)[:300]
+				frappe.local.message_log = []
+			check(f"{mode}-mode withholding: Create Cancellation's Cancellation saves and submits at minus its invoice, "
+				"the same withholding rows, and nets the invoice to nothing", ok and flt(c.grand_total, 2)
+				== -flt(pi.grand_total, 2) and len(c.taxes) == len(pi.taxes) and _gl(pi.name, c.name) == {},
+				c if not ok else (c.grand_total, [(t.account_head, t.tax_amount) for t in c.taxes], _gl(pi.name, c.name)))
+	finally:
+		frappe.db.rollback(save_point="cq_wht")
+		clear()
 
 
 def _subcontracting_rows_in_place(env):

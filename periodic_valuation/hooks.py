@@ -69,15 +69,21 @@ doc_events = {
 			# refuse at Save what the kernel refuses at Submit (STD-016)
 			"periodic_valuation.overrides.posting_guard.validate_posting_open",
 		],
+		# ...and is its original taken back as it was posted, read after every
+		# app's validate (on all six quantity doctypes below)
+		"before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror",
+		"before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror",
 	},
-	"Purchase Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Delivery Note": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Sales Invoice": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Subcontracting Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	"Purchase Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"], "before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror", "before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror"},
+	"Delivery Note": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"], "before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror", "before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror"},
+	"Sales Invoice": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"], "before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror", "before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror"},
+	"Subcontracting Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"], "before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror", "before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror"},
 	# a voucher's Cancellation is its original's exact copy (it mirrors the original's events)
 	"Landed Cost Voucher": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_copy", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Purchase Invoice": {
 		"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"],
+		"before_save": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror",
+		"before_submit": "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_mirror",
 		"on_submit": "periodic_valuation.periodic_moving_average.invoice_diff.on_purchase_invoice_submit",
 		# the draft Accounting Ledger preview shows the final GL, ours included
 		"before_gl_preview": "periodic_valuation.periodic_moving_average.invoice_diff.preview_invoice_diff",
