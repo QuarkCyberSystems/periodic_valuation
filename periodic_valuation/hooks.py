@@ -74,7 +74,8 @@ doc_events = {
 	"Delivery Note": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Sales Invoice": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Subcontracting Receipt": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
-	"Landed Cost Voucher": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
+	# a voucher's Cancellation is its original's exact copy (it mirrors the original's events)
+	"Landed Cost Voucher": {"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_copy", "periodic_valuation.overrides.posting_guard.validate_posting_open"]},
 	"Purchase Invoice": {
 		"validate": ["periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_date", "periodic_valuation.periodic_moving_average.cancellation.validate_cancellation_quantities", "periodic_valuation.overrides.posting_guard.validate_posting_open"],
 		"on_submit": "periodic_valuation.periodic_moving_average.invoice_diff.on_purchase_invoice_submit",

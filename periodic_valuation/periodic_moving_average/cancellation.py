@@ -788,6 +788,76 @@ def place_as_original(cancellation, original):
 				row.set(f, theirs.get(f))
 
 
+# A Landed Cost Voucher's or an Item Cost Adjustment's Cancellation posts the
+# mirror of its original's valuation events whatever its own rows say
+# (landed_cost.reverse_cost_events): it is its original's exact copy - the
+# receipts, the items, the charges and the amounts, row for row - or it is
+# refused at save. None: the header's fields.
+COPY_FIELDS = {
+	"Landed Cost Voucher": {
+		None: ("company", "distribute_charges_based_on", "total_taxes_and_charges", "total_vendor_invoices_cost"),
+		"purchase_receipts": ("receipt_document_type", "receipt_document"),
+		"items": ("item_code", "receipt_document_type", "receipt_document", "purchase_receipt_item", "stock_entry_item",
+			"qty", "amount", "applicable_charges", "cost_center"),
+		"taxes": ("expense_account", "amount", "base_amount", "exchange_rate"),
+		"vendor_invoices": ("vendor_invoice", "amount"),
+	},
+	"Item Cost Adjustment": {
+		None: ("company", "total_amount"),
+		"items": ("handover_key", "item_code", "warehouse", "bucket", "amount", "allocation_account", "cost_center",
+			"basis_qty"),
+	},
+}
+NUMBERS = ("Currency", "Float", "Int", "Percent")
+
+
+def validate_cancellation_copy(doc, method=None):
+	"""validate of a Landed Cost Voucher (doc_events) and of an Item Cost
+	Adjustment (its controller): a Cancellation of either is its original's
+	exact copy (COPY_FIELDS), refused at save where any of it differs; a
+	document carrying the pair, or half of it, that is no mirror is refused
+	as no Cancellation."""
+	if doc.doctype not in COPY_FIELDS or not (doc.get("is_cancellation") or doc.get("cancellation_against")):
+		return
+	if not is_mirror(doc):
+		_refuse_not_a_mirror(doc)
+	original = frappe.get_doc(doc.doctype, doc.cancellation_against)
+	from qcs_platform.ledger import attribution as attr
+
+	moved = []
+	for table, fields in COPY_FIELDS[doc.doctype].items():
+		if table is None:
+			head = [_label(doc, f) for f in fields if doc.meta.has_field(f) and _not_equal(doc, f, doc.get(f), original.get(f))]
+			moved += [", ".join(head)] if head else []
+			continue
+		if not doc.meta.has_field(table):
+			continue
+		mine, theirs = doc.get(table) or [], original.get(table) or []
+		label = _(doc.meta.get_label(table))
+		if len(mine) != len(theirs):
+			moved.append(_("{0}: {1} rows where it has {2}").format(label, len(mine), len(theirs)))
+			continue
+		for row, their in zip(mine, theirs):
+			held = [f for f in (*fields, *attr.dimension_fields(row.doctype)) if row.meta.has_field(f)]
+			fields_moved = [_label(row, f) for f in held if _not_equal(row, f, row.get(f), their.get(f))]
+			if fields_moved:
+				moved.append(_("{0} row {1}: {2}").format(label, row.idx, ", ".join(fields_moved)))
+	if moved:
+		frappe.throw(
+			_("This Cancellation is not a copy of {0} ({1}). A {2}'s Cancellation takes back exactly what {0} posted: "
+				"make it with Create Cancellation on {0}, and change only its posting date.").format(
+				original.name, "; ".join(moved), _(doc.doctype)),
+			title=_("Not the Original's Copy"),
+		)
+
+
+def _not_equal(doc, fieldname, mine, its):
+	df = doc.meta.get_field(fieldname)
+	if df and df.fieldtype in NUMBERS:
+		return flt(mine, 6) != flt(its, 6)
+	return (mine or None) != (its or None)
+
+
 def _label(row, fieldname):
 	"""What the form calls a field of the row: its label, an accounting
 	dimension's own label where the row has no such field."""

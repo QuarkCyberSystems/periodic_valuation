@@ -32,6 +32,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import flt, get_first_day, get_last_day, getdate
 
+from qcs_platform.core.reversal import is_cancellation, is_mirror
+
 from periodic_valuation.shared.routing import KERNEL_VALUATION_METHODS
 
 RECEIVER_TYPE = "MATERIAL"
@@ -41,7 +43,14 @@ ANY_STOCK_ON_HAND = 1e-9
 
 class ItemCostAdjustment(Document):
 	def validate(self):
-		if self.get("is_cancellation"):
+		from periodic_valuation.periodic_moving_average.cancellation import validate_cancellation_copy
+
+		# the controller's own validate runs before every doc_events row, the
+		# platform's save guard among them, so the pair is tested here: a
+		# mirror is its original's exact copy; a document that only carries
+		# the pair is no Cancellation and is refused as one
+		validate_cancellation_copy(self)
+		if is_mirror(self):
 			refusal = raised_by_push_refusal(frappe.get_doc(self.doctype, self.cancellation_against))
 			if refusal:
 				frappe.throw(refusal, title=_("Cancelled With Its Run"))
@@ -76,8 +85,10 @@ class ItemCostAdjustment(Document):
 			total += flt(row.amount)
 		self.total_amount = flt(total, self.precision("total_amount"))
 
+	# before_submit and on_submit run after validate, the save guard
+	# included: the pair is a mirror's and is read, not tested again
 	def before_submit(self):
-		if self.get("is_cancellation"):
+		if is_cancellation(self):
 			return
 		from qcs_platform import handover
 		from qcs_platform.contracts import HandoverLine
@@ -88,7 +99,7 @@ class ItemCostAdjustment(Document):
 		)
 
 	def on_submit(self):
-		if self.get("is_cancellation"):
+		if is_cancellation(self):
 			self._reverse()
 			return
 		for row in self.items:

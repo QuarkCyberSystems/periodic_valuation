@@ -40,7 +40,12 @@ R4-S3 every Cancellation sits where its original was posted, on all six
     submit and posts nothing; the real one keeps every row where its
     original row sits (project_accounting keeps each) and nets its original
     to nothing on every account and cost centre. The fields held include
-    every field project_accounting keeps a Cancellation's row by.
+    every field project_accounting keeps a Cancellation's row by. A document
+    taken back whole is its original at its figures too, an item-less row
+    included: a credit or debit note at half its rate carrying the pair is
+    refused. A Landed Cost Voucher's or an Item Cost Adjustment's
+    Cancellation is its original's exact copy: one with a charge, a
+    receipt, an amount or a cost centre changed is refused at save.
 F4  a standard cost Stock Entry Cancellation takes back its row's quantity: 3
     of an issue of 4 in the issue's month, in a later month (settled and not),
     a second takes the last 1, a third is refused; with part of an issue back
@@ -279,6 +284,8 @@ def _moving_average():
 	_case(_rows_in_place, env)
 	_case(_figures_mirror, env)
 	_case(_subcontracting_rows_in_place, env)
+	_case(_landed_cost_copy, env)
+	_case(_cost_adjustment_copy, env)
 
 
 def _map_pr(env, item, qty, rate):
@@ -1463,6 +1470,77 @@ def _subcontracting_receipt(env, r):
 	scr.insert(ignore_permissions=True)
 	scr.submit()
 	return scr
+
+
+def _landed_cost_copy(env):
+	"""A Landed Cost Voucher's Cancellation mirrors the original's events
+	whatever its own rows say, so it is the original's exact copy: one with a
+	charge's amount, a receipt row, an item's charge or cost centre changed
+	off the desk, or a receipt added, is refused at save and posts nothing;
+	the real one posts the mirror."""
+	r = _routing_env(env)
+	it = env.item("_CQ-MAP-LCV")
+	pr = _map_pr(env, it, 10, 10)
+	pr2 = _map_pr(env, it, 5, 10)
+	freight = _expense_account(env.company, "_CQ Freight")
+	lcv = frappe.get_doc({"doctype": "Landed Cost Voucher", "company": env.company, "posting_date": nowdate(),
+		"distribute_charges_based_on": "Qty",
+		"purchase_receipts": [{"receipt_document_type": "Purchase Receipt", "receipt_document": pr.name}],
+		"taxes": [{"description": "freight", "expense_account": freight, "amount": 30}]})
+	lcv.insert(ignore_permissions=True)
+	lcv.submit()
+	frappe.db.savepoint("cq_real")
+	check("landed cost: its real Cancellation saves", bool(_make("Landed Cost Voucher", lcv.name).name))
+	frappe.db.rollback(save_point="cq_real")
+
+	def charge(c):
+		c.taxes[0].amount = 20
+	_moved("landed cost: a charge's amount changed off the desk", lcv, charge, "not a copy",
+		_label_of("Landed Cost Taxes and Charges", "amount"))
+
+	def item_charge(c):
+		c.items[0].cost_center = r.other
+	_moved("landed cost: an item row's cost centre changed off the desk", lcv, item_charge, "not a copy",
+		_label_of("Landed Cost Item", "cost_center"))
+
+	def receipt(c):
+		c.append("purchase_receipts", {"receipt_document_type": "Purchase Receipt", "receipt_document": pr2.name})
+		c.set("items", [])
+	_moved("landed cost: a receipt added off the desk", lcv, receipt, "not a copy")
+	c = _save_submit(_make("Landed Cost Voucher", lcv.name))
+	check("landed cost: the real Cancellation posts the mirror, the pair netting to nothing",
+		_net_by_centre(lcv.name, c.name) == {} and _posted(c.name) > 0, _net_by_centre(lcv.name, c.name))
+
+
+def _cost_adjustment_copy(env):
+	"""An Item Cost Adjustment's Cancellation, likewise: its amount, item or
+	cost centre changed off the desk is refused at save; the real one posts
+	the mirror."""
+	from periodic_valuation.tests.smoke_item_cost_adjustment import PATH, StubSource, _account, source
+
+	r = _routing_env(env)
+	it = env.item("_CQ-MAP-ICA")
+	_map_pr(env, it, 10, 10)
+	account = _account(env.company)
+	stub = StubSource(env.company, account, r.main)
+	stub.add("K-CQ", it, 40.0, env.wh)
+	with source(stub):
+		line = next(x for x in frappe.get_attr(f"{PATH}.get_pending")(env.company)["lines"] if x["handover_key"] == "K-CQ")
+		ica = frappe.get_doc({"doctype": "Item Cost Adjustment", "company": env.company, "posting_date": nowdate(),
+			"items": [{**line, "basis_qty": 10}]})
+		ica.insert(ignore_permissions=True)
+		ica.submit()
+		child = "Item Cost Adjustment Item"
+		_moved("cost adjustment: a row's amount changed off the desk", ica, _row_edit(amount=10), "not a copy",
+			_label_of(child, "amount"))
+		_moved("cost adjustment: a row's cost centre changed off the desk", ica, _row_edit(cost_center=r.other),
+			"not a copy", _label_of(child, "cost_center"))
+		_moved("cost adjustment: a row's warehouse changed off the desk", ica, _row_edit(warehouse=r.wh2), "not a copy",
+			_label_of(child, "warehouse"))
+		c = _save_submit(_make("Item Cost Adjustment", ica.name))
+		check("cost adjustment: the real Cancellation posts the mirror and releases the take",
+			_net_by_centre(ica.name, c.name) == {} and stub.released == [ica.name], (_net_by_centre(ica.name, c.name),
+				stub.released))
 
 
 # ------------------------------------------------------- standard cost
