@@ -368,7 +368,7 @@ ROW_PLACE = ("item_code", "uom", "conversion_factor", "s_warehouse", "t_warehous
 # and fills an empty row warehouse from the set warehouses
 HEADER_PLACE = ("project", "cost_center", "set_warehouse", "set_from_warehouse", "set_target_warehouse",
 	"rejected_warehouse", "supplier_warehouse", "from_warehouse", "to_warehouse")
-# A document taken back whole (DR-81: every doctype but a Stock Entry) is its
+# A document taken back whole (every doctype but a Stock Entry) is its
 # original's mirror at its figures too, on every row - a row without an item
 # and a service row included - and in its totals and its taxes: a credit note
 # made by core's return maker, its rates halved and the pair set, would
